@@ -4,10 +4,10 @@ import {
     type Compression,
     type Encoding,
     type Seed,
-    unpackDirectData as pmpUnpackDirectData,
 } from '@solana-program/program-metadata';
 import { Address } from '@solana/kit';
 
+import { unpackPmpDirectData } from './pmp-content.js';
 import {
     fromBase58,
     readU32LE,
@@ -282,7 +282,7 @@ function tryDecode(state: VirtualState): string | null {
     if (state.dataLength === 0) return null;
 
     try {
-        return pmpUnpackDirectData({
+        return unpackPmpDirectData({
             compression: state.compression as Compression,
             data: state.data.slice(0, state.dataLength),
             encoding: state.encoding as Encoding,

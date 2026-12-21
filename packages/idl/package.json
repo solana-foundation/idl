@@ -1,6 +1,6 @@
 {
     "name": "@solana/idl",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "description": "Fetch and reconstruct Solana program IDLs from on-chain Anchor and Program Metadata (PMP) accounts.",
     "keywords": [
         "anchor",
@@ -62,10 +62,12 @@
     },
     "dependencies": {
         "@solana-program/program-metadata": "^0.11.0",
-        "commander": "^13.0.0"
+        "commander": "^13.0.0",
+        "pako": "^2.1.0"
     },
     "devDependencies": {
-        "@solana/kit": "^8.5.0"
+        "@solana/kit": "^8.5.0",
+        "@types/pako": "^2.0.3"
     },
     "peerDependencies": {
         "@solana/kit": "^8.5.0"

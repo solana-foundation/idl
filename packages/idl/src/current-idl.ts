@@ -5,6 +5,7 @@ import { fetchEncodedAccount } from '@solana/kit';
 import { findAnchorIdlAddress } from './anchor.js';
 import { inflate } from './decompress.js';
 import { type FetchIdlResult, type IdlResult, unwrapIdl } from './idl-result.js';
+import type { PmpContentOptions } from './pmp-content.js';
 import { decodePmpIdlFromBufferAccount, fetchPmpIdl } from './pmp-idl.js';
 import { readU32LE, type SolanaRpcClient } from './rpc.js';
 
@@ -168,11 +169,15 @@ export async function fetchIdlFromBuffer(rpc: SolanaRpcClient, bufferAddress: Ad
 export async function fetchIdlWrapped(
     rpc: SolanaRpcClient,
     programId: Address,
-    options?: { seed?: Seed; authority?: Address | null },
+    options?: { seed?: Seed; authority?: Address | null } & PmpContentOptions,
 ): Promise<FetchIdlResult> {
     const seed: Seed = options?.seed ?? 'idl';
 
-    const pmp = await fetchPmpIdl(rpc, programId, { authority: options?.authority, seed });
+    const pmp = await fetchPmpIdl(rpc, programId, {
+        authority: options?.authority,
+        followUrlSources: options?.followUrlSources,
+        seed,
+    });
     if (pmp.status === 'ok') return pmp;
 
     const anchor = await fetchAnchorIdl(rpc, programId);
@@ -198,7 +203,7 @@ export async function fetchIdlWrapped(
 export async function fetchIdl<T = unknown>(
     rpc: SolanaRpcClient,
     programId: Address,
-    options?: { seed?: Seed; authority?: Address | null },
+    options?: { seed?: Seed; authority?: Address | null } & PmpContentOptions,
 ): Promise<T | null> {
     const unwrapped = unwrapIdl<T>(await fetchIdlWrapped(rpc, programId, options));
     return unwrapped ? unwrapped.idl : null;
