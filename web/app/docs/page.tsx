@@ -189,7 +189,8 @@ export default function DocsPage() {
               Current IDL for a program, resolved PMP-first with fndn fallback then Anchor.
               Returns <Inline>404</Inline> if no IDL exists. The server does not fetch a PMP IDL
               hosted at a URL: an Anchor result then carries it as <Inline>pmpUrl</Inline>, and
-              with no Anchor IDL the response is a <Inline>422</Inline> with <Inline>url</Inline>.
+              with no Anchor IDL the response is a <Inline>422</Inline> with{' '}
+              <Inline>reason: &quot;url&quot;</Inline> and <Inline>url</Inline>.
             </p>
             <Code>{`curl "${BASE}/api/idl?programId=${PROGRAM}"`}</Code>
             <Code>{`{
@@ -209,7 +210,8 @@ export default function DocsPage() {
               PMP and Anchor side-by-side with version, slot, and timestamp. Each source returns at
               most one entry (the live revision). Either array can be empty if that source has no
               IDL. When the PMP IDL is hosted at a URL, <Inline>pmp</Inline> is empty and{' '}
-              <Inline>pmpUrl</Inline> holds the URL: this server does not fetch off-chain IDLs
+              <Inline>pmpUrl</Inline> holds the URL, with the reason in{' '}
+              <Inline>pmpUrlError</Inline>: this server does not fetch off-chain IDLs
               (the web UI loads them in your browser instead, where the host allows it).
             </p>
             <Code>{`curl "${BASE}/api/latest?programId=${PROGRAM}&cluster=mainnet-beta"`}</Code>

@@ -424,7 +424,7 @@ export function buildProgram(options: RunCliOptions = {}): Command {
         .option('-a, --authority <address>', 'Authority address (for non-canonical PMP metadata)')
         .option(
             '--latest',
-            'Print {programId, pmpAddress, anchorAddress, pmp[], anchor[]} with parsed version (same shape as GET /api/latest). For publish timing, use --history.',
+            'Print {programId, pmpAddress, anchorAddress, pmp[], anchor[], pmpUrl?, pmpUrlError?} with parsed version (same shape as GET /api/latest). For publish timing, use --history.',
         )
         .option('--history', 'Replay the full IDL version history from on-chain transactions')
         .option(
@@ -522,7 +522,11 @@ export function buildProgram(options: RunCliOptions = {}): Command {
                 }
                 if (result.status === 'corrupt') {
                     console.error(
-                        pc.red(`IDL present but its bytes could not be decoded (${result.source}, ${result.reason}).`),
+                        pc.red(
+                            result.reason === 'url' && result.cause instanceof Error
+                                ? `${result.cause.message} (${result.source}, ${result.reason}).`
+                                : `IDL present but its bytes could not be decoded (${result.source}, ${result.reason}).`,
+                        ),
                     );
                     process.exit(1);
                 }

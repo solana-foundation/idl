@@ -75,8 +75,10 @@ export async function buildPmpIdlLookups(
  *  - `ACCOUNT_NOT_FOUND` (and empty content) → `absent` — no IDL published here;
  *  - `FAILED_TO_DECODE_ACCOUNT` → `corrupt` (`'framing'`) — the account exists
  *    but its bytes aren't a valid metadata account;
- *  - a non-`SolanaError` throw → `corrupt` (`'payload'`) — the metadata decoded
- *    but its content couldn't be decompressed/decoded;
+ *  - a `PmpUrlSourceError` → `corrupt` (`'url'`) — the content is hosted at a
+ *    URL that was not retrieved;
+ *  - any other non-`SolanaError` throw → `corrupt` (`'payload'`) — the metadata
+ *    decoded but its content couldn't be decompressed/decoded;
  *  - any *other* `SolanaError` → a genuine RPC/transport failure, **re-thrown**
  *    so it surfaces to the caller (the only throw the public API makes).
  *
@@ -105,7 +107,7 @@ async function fetchPmpContent(
             return { cause: err, reason: 'framing', status: 'corrupt' };
         }
         if (isSolanaError(err)) throw err;
-        return { cause: err, reason: 'payload', status: 'corrupt' };
+        return { cause: err, reason: err instanceof PmpUrlSourceError ? 'url' : 'payload', status: 'corrupt' };
     }
 }
 
@@ -123,7 +125,7 @@ async function fetchPmpContent(
  * following up to `URL_FETCH_MAX_REDIRECTS` `https:` redirects, with a timeout
  * and a size cap; pass `followUrlSources: false` to never fetch it
  * (recommended on servers). URL content that isn't retrieved is a `corrupt`
- * result whose `cause` is a `PmpUrlSourceError` with the `url` and a `kind`.
+ * result with reason `'url'`, whose `cause` is a `PmpUrlSourceError` with the `url` and a `kind`.
  *
  * **Throws only on RPC failure.** A transport/server error from the RPC
  * propagates (classify it with `classifyRpcError`); every data outcome is a

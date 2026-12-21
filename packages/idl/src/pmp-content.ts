@@ -58,8 +58,8 @@ export type PmpUrlSourceErrorKind =
 /**
  * Thrown when a PMP metadata account stores its content at a URL and that
  * content was not retrieved; `kind` says why. Carries the `url` so a UI can
- * link to it, and for `http-status` the response `status`. Fetchers surface it
- * as the `cause` of a `corrupt` (`'payload'`) result.
+ * link to it, and for `http-status` (only) the response `status`. Fetchers
+ * surface it as the `cause` of a `corrupt` (`'url'`) result.
  */
 export class PmpUrlSourceError extends Error {
     override readonly name = 'PmpUrlSourceError';
@@ -67,6 +67,13 @@ export class PmpUrlSourceError extends Error {
     readonly kind: PmpUrlSourceErrorKind;
     readonly status?: number;
 
+    constructor(url: string, kind: 'http-status', message: string, options: { cause?: unknown; status: number });
+    constructor(
+        url: string,
+        kind: Exclude<PmpUrlSourceErrorKind, 'http-status'>,
+        message: string,
+        options?: { cause?: unknown; status?: never },
+    );
     constructor(
         url: string,
         kind: PmpUrlSourceErrorKind,
@@ -103,8 +110,11 @@ export type PmpContentOptions = {
  * redirect, so there a redirecting URL fails with kind `redirect`.
  */
 async function fetchUrlContent(rawUrl: string): Promise<string> {
-    const fail = (kind: PmpUrlSourceErrorKind, message: string, options?: { cause?: unknown; status?: number }) =>
-        new PmpUrlSourceError(rawUrl, kind, message, options);
+    const fail = (
+        kind: Exclude<PmpUrlSourceErrorKind, 'http-status'>,
+        message: string,
+        options?: { cause?: unknown },
+    ) => new PmpUrlSourceError(rawUrl, kind, message, options);
 
     let url: URL;
     try {
@@ -140,7 +150,7 @@ async function fetchUrlContent(rawUrl: string): Promise<string> {
         }
 
         if (!response.ok) {
-            throw fail('http-status', `HTTP ${response.status}`, { status: response.status });
+            throw new PmpUrlSourceError(rawUrl, 'http-status', `HTTP ${response.status}`, { status: response.status });
         }
         const declared = Number(response.headers.get('content-length'));
         if (declared > MAX_DECOMPRESSED_BYTES) {

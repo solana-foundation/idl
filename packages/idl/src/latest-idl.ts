@@ -27,7 +27,7 @@ import type { Address } from '@solana/kit';
 import { findAnchorIdlAddress } from './anchor.js';
 import { fetchAnchorIdl } from './current-idl.js';
 import type { IdlSource } from './idl-result.js';
-import { type PmpContentOptions, PmpUrlSourceError } from './pmp-content.js';
+import { type PmpContentOptions, PmpUrlSourceError, type PmpUrlSourceErrorKind } from './pmp-content.js';
 import { fetchPmpIdl } from './pmp-idl.js';
 import type { SolanaRpcClient } from './rpc.js';
 
@@ -60,6 +60,8 @@ export type LatestIdls = {
      * program's owner: check its scheme before rendering it as a link.
      */
     pmpUrl?: string;
+    /** Why `pmpUrl` was not retrieved, from its `PmpUrlSourceError`; set together with `pmpUrl`. */
+    pmpUrlError?: { kind: PmpUrlSourceErrorKind; status?: number; message: string };
 };
 
 function extractVersion(content: string): string | null {
@@ -110,7 +112,14 @@ export async function fetchLatestIdls(
         pmp: pmpResult.status === 'ok' ? [buildVersion('pmp', pmpResult.content)] : [],
         pmpAddress: pmpResult.address,
         ...(pmpResult.status === 'corrupt' && pmpResult.cause instanceof PmpUrlSourceError
-            ? { pmpUrl: pmpResult.cause.url }
+            ? {
+                  pmpUrl: pmpResult.cause.url,
+                  pmpUrlError: {
+                      kind: pmpResult.cause.kind,
+                      message: pmpResult.cause.message,
+                      ...(pmpResult.cause.status !== undefined ? { status: pmpResult.cause.status } : {}),
+                  },
+              }
             : {}),
         programId,
     };
