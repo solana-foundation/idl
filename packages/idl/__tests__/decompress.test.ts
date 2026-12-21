@@ -19,7 +19,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { fetchAnchorIdl } from '../src/current-idl.js';
 import { DecompressedSizeError, inflate, inflateAutodetect, MAX_DECOMPRESSED_BYTES } from '../src/decompress.js';
 import { fetchLatestIdls } from '../src/latest-idl.js';
-import { PmpUrlSourceError } from '../src/pmp-content.js';
+import { PmpUrlSourceError, URL_FETCH_TIMEOUT_MS } from '../src/pmp-content.js';
 import { fetchPmpIdl, fetchPmpIdlFromBuffer } from '../src/pmp-idl.js';
 import type { SolanaRpcClient } from '../src/rpc.js';
 
@@ -166,6 +166,7 @@ describe('fetchPmpIdl keeps resolving every data source', () => {
 describe('Url data sources are fetched with guard rails', () => {
     afterEach(() => {
         vi.unstubAllGlobals();
+        vi.restoreAllMocks();
     });
 
     async function resolveUrl(url: string, options?: { followUrlSources?: boolean }) {
@@ -219,11 +220,57 @@ describe('Url data sources are fetched with guard rails', () => {
         expect(sent).toBeLessThan(MAX_DECOMPRESSED_BYTES + 4 * chunk.length);
     });
 
-    test('a failed fetch (redirect, network error, timeout) is reported with the URL', async () => {
+    test('a failed fetch (redirect, network error) is reported with the URL', async () => {
         stubFetch(() => {
             throw new TypeError('fetch failed');
         });
         expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json');
+    });
+
+    test.each([
+        ['a non-2xx status', { status: 500 }],
+        ['an oversized content-length', { headers: { 'content-length': String(MAX_DECOMPRESSED_BYTES + 1) } }],
+    ])('the body of a response rejected for %s is cancelled', async (_name, init) => {
+        let cancelled = false;
+        const body = new ReadableStream<Uint8Array>({
+            cancel() {
+                cancelled = true;
+            },
+        });
+        stubFetch(() => new Response(body, init));
+        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json');
+        expect(cancelled).toBe(true);
+    });
+
+    test('a fetch that never responds is aborted by the timeout', async () => {
+        const timeout = shortenFetchTimeout();
+        stubFetch(
+            init =>
+                new Promise<Response>((_resolve, reject) => {
+                    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error));
+                }),
+        );
+        const out = await resolveUrl('https://example.com/idl.json');
+        expect(timeout).toHaveBeenCalledWith(URL_FETCH_TIMEOUT_MS);
+        expectUrlCause(out, 'https://example.com/idl.json');
+        expect(out.status === 'corrupt' && (out.cause as Error).cause).toMatchObject({ name: 'TimeoutError' });
+    });
+
+    test('the timeout also covers a body that stalls after the headers', async () => {
+        shortenFetchTimeout();
+        stubFetch(init => {
+            // Like a real fetch, aborting the request's signal errors the body stream.
+            const stalled = new ReadableStream<Uint8Array>({
+                start(controller) {
+                    controller.enqueue(new TextEncoder().encode('{"name":'));
+                    init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason));
+                },
+            });
+            return new Response(stalled);
+        });
+        const out = await resolveUrl('https://example.com/idl.json');
+        expectUrlCause(out, 'https://example.com/idl.json');
+        expect(out.status === 'corrupt' && (out.cause as Error).cause).toMatchObject({ name: 'TimeoutError' });
     });
 
     test('fetchLatestIdls exposes the URL as pmpUrl when it was not followed', async () => {
@@ -245,10 +292,16 @@ describe('Url data sources are fetched with guard rails', () => {
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
-function stubFetch(respond: () => Response) {
-    const fetchMock = vi.fn((_url: unknown, _init?: RequestInit) => Promise.resolve().then(respond));
+function stubFetch(respond: (init?: RequestInit) => Response | Promise<Response>) {
+    const fetchMock = vi.fn((_url: unknown, init?: RequestInit) => Promise.resolve().then(() => respond(init)));
     vi.stubGlobal('fetch', fetchMock);
     return fetchMock;
+}
+
+/** Make the URL fetch time out after `ms` instead of {@link URL_FETCH_TIMEOUT_MS}, so timeout tests run fast. */
+function shortenFetchTimeout(ms = 20) {
+    const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+    return vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => realTimeout(ms));
 }
 
 function accountValue(data: Uint8Array, owner: string) {

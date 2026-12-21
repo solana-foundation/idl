@@ -71,8 +71,9 @@ async function fetchUrlContent(rawUrl: string): Promise<string> {
     }
     if (url.protocol !== 'https:') throw new PmpUrlSourceError(rawUrl, 'only https URLs are fetched');
 
+    let response: Response | undefined;
     try {
-        const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS) });
+        response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS) });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const declared = Number(response.headers.get('content-length'));
         if (declared > MAX_DECOMPRESSED_BYTES) throw new DecompressedSizeError(MAX_DECOMPRESSED_BYTES);
@@ -99,6 +100,9 @@ async function fetchUrlContent(rawUrl: string): Promise<string> {
         }
         return new TextDecoder().decode(body);
     } catch (cause) {
+        // Release a rejected download's connection now instead of at the timeout.
+        // A no-op when the body was already read to the end, cancelled or errored.
+        await response?.body?.cancel().catch(() => {});
         const reason = cause instanceof Error ? cause.message : String(cause);
         throw new PmpUrlSourceError(rawUrl, reason, { cause });
     }
