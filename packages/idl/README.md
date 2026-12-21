@@ -153,31 +153,61 @@ if (wrapped.status === 'ok') {
 
 Every result — **including `absent`** — carries the `address` it queried (the derived PDA, or the buffer address you passed), so you can log or retry without re-deriving it. `absent` has no `source`, though: when an auto-detect buffer or the PMP→Anchor orchestrator finds nothing, there's no honest single source to report.
 
+### URL-hosted IDLs and size limits
+
+Every byte this package decodes comes from accounts that anyone can write for a program they control, so it applies limits that a hostile payload can't get past:
+
+- **Decompression is capped** at `MAX_DECOMPRESSED_BYTES` (32 MiB; published IDLs are well under 2 MB). A payload that would inflate past it, Anchor or PMP, is a `corrupt` (`'payload'`) result with a `DecompressedSizeError` on `cause`, never an out-of-memory crash. A truncated zlib/gzip stream is `corrupt` too, not a short or empty IDL.
+- **A PMP IDL can live at a URL** (the account's data source is `Url`). By default the URL is fetched, with guard rails: `https:` only, at most `URL_FETCH_MAX_REDIRECTS` (3) redirects, each to an `https:` URL, a `URL_FETCH_TIMEOUT_MS` (10 s) timeout covering every hop and the body, a 2xx status, and a non-empty body under the size cap. In browsers a redirecting URL fails, because the browser hides where a redirect goes.
+- **On a server, pass `followUrlSources: false`.** The URL is chosen by the program's owner, so following it lets anyone make your server request an address of their choosing. `fetchIdl`, `fetchIdlWrapped`, `fetchPmpIdl` and `fetchLatestIdls` all take the option.
+
+Content at a URL that wasn't retrieved, whether opted out or failed, is a `corrupt` (`'payload'`) result whose `cause` is a `PmpUrlSourceError`. It carries the `url`, a `kind` saying why, and for `http-status` the response `status`:
+
+```ts
+import { fetchLatestIdls, fetchPmpIdl, PmpUrlSourceError } from '@solana/idl';
+
+const pmp = await fetchPmpIdl(rpc, programId, { followUrlSources: false });
+if (pmp.status === 'corrupt' && pmp.cause instanceof PmpUrlSourceError) {
+    // kind: 'disabled' | 'invalid-url' | 'protocol' | 'redirect' | 'http-status'
+    //     | 'timeout' | 'size' | 'empty' | 'network'
+    console.log(pmp.cause.url, pmp.cause.kind);
+}
+
+// fetchLatestIdls surfaces the same URL as `pmpUrl` (and `pmp` is empty), so a UI can link to it.
+const latest = await fetchLatestIdls(rpc, programId, { followUrlSources: false });
+if (latest.pmpUrl?.startsWith('https://')) console.log('IDL hosted at', latest.pmpUrl);
+```
+
+`pmpUrl` is owner-chosen text: check its scheme before rendering it as a link.
+
 ### Exports
 
-| Export                                           | Purpose                                                                                                                                                                                                                          |
-| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `fetchIdl`                                       | Headline shortcut: the **parsed IDL object** (`T \| null`), PMP-first with fndn fallback then Anchor. `null` folds absent / corrupt / invalid                                                                                    |
-| `fetchIdlWrapped`                                | Same resolution, full outcome: `FetchIdlResult` (`ok` with byte-exact `content` + `source` / `absent` / `corrupt`)                                                                                                               |
-| `fetchAnchorIdl`                                 | Live Anchor IDL only as `IdlResult<'anchor'>` (`ok` / `corrupt` / `absent`); never throws on data, only on RPC failure                                                                                                           |
-| `fetchPmpIdl`                                    | Live PMP IDL only as `PmpIdlResult` (adds the matched `authority`); canonical then fndn                                                                                                                                          |
-| `fetchIdlFromBuffer`                             | Decode a staging buffer account directly → `IdlResult`, auto-detecting Anchor vs PMP                                                                                                                                             |
-| `fetchAnchorIdlFromBuffer`                       | Decode an Anchor `IdlAccount` (canonical PDA or buffer) by address → `IdlResult<'anchor'>`                                                                                                                                       |
-| `fetchPmpIdlFromBuffer`                          | Decode a PMP `Buffer` account by address → `IdlResult<'pmp'>` (zlib+utf8 by default; `opts.format` to force one)                                                                                                                 |
-| `unwrapIdl`, `unwrapIdlOrThrow`                  | Collapse any `*Result` to `Idl \| null` — lenient (invalid/corrupt/absent → `null`) or throwing (`IdlDecodeError` / `IdlValidationError`; only `absent` → `null`)                                                                |
-| `parseIdl`                                       | Value-returning parse + validate of an `ok` result's `content` → `{ ok, idl }` or `{ ok: false, reason }` (`'json'` / `'shape'`)                                                                                                 |
-| `fetchLatestIdls`                                | PMP + Anchor side-by-side with parsed version + raw content (powers `--latest`)                                                                                                                                                  |
-| `fetchAllHistories`                              | Full PMP + Anchor history side-by-side (powers `--history` / `/api/history`)                                                                                                                                                     |
-| `reconstructPmpHistory`                          | Replay PMP transactions into a history of `VirtualState` snapshots                                                                                                                                                               |
-| `reconstructAnchorHistory`                       | Replay Anchor IDL transactions into a history of snapshots                                                                                                                                                                       |
-| `findAnchorIdlAddress`, `findPmpMetadataAddress` | PDA derivation helpers                                                                                                                                                                                                           |
-| `buildPmpIdlLookups`                             | Enumerate PMP PDAs to try (canonical + every fndn fallback)                                                                                                                                                                      |
-| `IDL_FALLBACK_PMP_AUTHORITIES`                   | Array of non-canonical PMP authorities baked into `fetchIdl` / `fetchPmpIdl`                                                                                                                                                     |
-| `classifyRpcError`, `isTransientRpcError`        | Classify an RPC failure as `transient` (retry / 5xx) vs `misconfig`; `null` if not a `SolanaError`                                                                                                                               |
-| `IdlDecodeError`                                 | A present account whose **bytes** can't be decoded (`reason: 'framing' \| 'payload'` — container won't parse vs. payload won't decode, with the underlying error on `cause`). Thrown by `unwrapIdlOrThrow` on a `corrupt` result |
-| `IdlValidationError`                             | Decoded **content** that isn't a usable IDL — not JSON, or not a JSON object (`reason: 'json' \| 'shape'`, with the raw `content`). Thrown by `unwrapIdlOrThrow`                                                                 |
+| Export                                            | Purpose                                                                                                                                                                                                                          |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fetchIdl`                                        | Headline shortcut: the **parsed IDL object** (`T \| null`), PMP-first with fndn fallback then Anchor. `null` folds absent / corrupt / invalid                                                                                    |
+| `fetchIdlWrapped`                                 | Same resolution, full outcome: `FetchIdlResult` (`ok` with byte-exact `content` + `source` / `absent` / `corrupt`)                                                                                                               |
+| `fetchAnchorIdl`                                  | Live Anchor IDL only as `IdlResult<'anchor'>` (`ok` / `corrupt` / `absent`); never throws on data, only on RPC failure                                                                                                           |
+| `fetchPmpIdl`                                     | Live PMP IDL only as `PmpIdlResult` (adds the matched `authority`); canonical then fndn                                                                                                                                          |
+| `fetchIdlFromBuffer`                              | Decode a staging buffer account directly → `IdlResult`, auto-detecting Anchor vs PMP                                                                                                                                             |
+| `fetchAnchorIdlFromBuffer`                        | Decode an Anchor `IdlAccount` (canonical PDA or buffer) by address → `IdlResult<'anchor'>`                                                                                                                                       |
+| `fetchPmpIdlFromBuffer`                           | Decode a PMP `Buffer` account by address → `IdlResult<'pmp'>` (zlib+utf8 by default; `opts.format` to force one)                                                                                                                 |
+| `unwrapIdl`, `unwrapIdlOrThrow`                   | Collapse any `*Result` to `Idl \| null` — lenient (invalid/corrupt/absent → `null`) or throwing (`IdlDecodeError` / `IdlValidationError`; only `absent` → `null`)                                                                |
+| `parseIdl`                                        | Value-returning parse + validate of an `ok` result's `content` → `{ ok, idl }` or `{ ok: false, reason }` (`'json'` / `'shape'`)                                                                                                 |
+| `fetchLatestIdls`                                 | PMP + Anchor side-by-side with parsed version + raw content (powers `--latest`)                                                                                                                                                  |
+| `fetchAllHistories`                               | Full PMP + Anchor history side-by-side (powers `--history` / `/api/history`)                                                                                                                                                     |
+| `reconstructPmpHistory`                           | Replay PMP transactions into a history of `VirtualState` snapshots                                                                                                                                                               |
+| `reconstructAnchorHistory`                        | Replay Anchor IDL transactions into a history of snapshots                                                                                                                                                                       |
+| `findAnchorIdlAddress`, `findPmpMetadataAddress`  | PDA derivation helpers                                                                                                                                                                                                           |
+| `buildPmpIdlLookups`                              | Enumerate PMP PDAs to try (canonical + every fndn fallback)                                                                                                                                                                      |
+| `IDL_FALLBACK_PMP_AUTHORITIES`                    | Array of non-canonical PMP authorities baked into `fetchIdl` / `fetchPmpIdl`                                                                                                                                                     |
+| `classifyRpcError`, `isTransientRpcError`         | Classify an RPC failure as `transient` (retry / 5xx) vs `misconfig`; `null` if not a `SolanaError`                                                                                                                               |
+| `IdlDecodeError`                                  | A present account whose **bytes** can't be decoded (`reason: 'framing' \| 'payload'` — container won't parse vs. payload won't decode, with the underlying error on `cause`). Thrown by `unwrapIdlOrThrow` on a `corrupt` result |
+| `IdlValidationError`                              | Decoded **content** that isn't a usable IDL — not JSON, or not a JSON object (`reason: 'json' \| 'shape'`, with the raw `content`). Thrown by `unwrapIdlOrThrow`                                                                 |
+| `PmpUrlSourceError`                               | `cause` of a `corrupt` PMP result whose content lives at a URL that wasn't retrieved: `url`, `kind`, and `status` for `http-status` (see [URL-hosted IDLs and size limits](#url-hosted-idls-and-size-limits))                    |
+| `DecompressedSizeError`, `MAX_DECOMPRESSED_BYTES` | `cause` of a `corrupt` result whose payload inflates past the cap, and the cap itself (32 MiB)                                                                                                                                   |
+| `URL_FETCH_TIMEOUT_MS`, `URL_FETCH_MAX_REDIRECTS` | Limits applied when fetching a URL-hosted PMP IDL (10 s, 3 redirects)                                                                                                                                                            |
 
-Types: `Idl<T>`, `IdlSource`, `IdlResult<S>`, `PmpIdlResult`, `FetchIdlResult`, `PmpIdlLookup`, `PmpDecodeFormat`, `LatestIdls`, `LatestIdlVersion`, `AllHistories`, `VirtualState`, `Snapshot`, `SolanaRpcClient`, `RpcErrorClass`, `IdlDecodeReason`, `IdlValidationReason`.
+Types: `Idl<T>`, `IdlSource`, `IdlResult<S>`, `PmpIdlResult`, `FetchIdlResult`, `PmpIdlLookup`, `PmpDecodeFormat`, `LatestIdls`, `LatestIdlVersion`, `AllHistories`, `VirtualState`, `Snapshot`, `SolanaRpcClient`, `RpcErrorClass`, `IdlDecodeReason`, `IdlValidationReason`, `PmpContentOptions`, `PmpUrlSourceErrorKind`.
 
 ## Browser usage
 
@@ -300,9 +330,11 @@ All routes accept a **`cluster`** parameter (`mainnet-beta` (default) or `devnet
 }
 ```
 
-`type` is `"pmp"` or `"anchor"`. `idl` is JSON-parsed when possible, otherwise returned as a string. Returns `400` for a missing or invalid `programId` / `cluster`, `404` when neither source has an IDL, `422` when an IDL account is present but its bytes can't be decoded (`{ error, source, reason }`), `500` when the cluster's RPC env var is unset.
+`type` is `"pmp"` or `"anchor"`. `idl` is JSON-parsed when possible, otherwise returned as a string. Returns `400` for a missing or invalid `programId` / `cluster`, `404` when neither source has an IDL, `422` when an IDL account is present but its bytes can't be decoded (`{ error, source, reason }`) or the PMP IDL is hosted at a URL (`{ error, source, reason, url }`), `500` when the cluster's RPC env var is unset.
 
-**`GET /api/latest?programId=<address>&cluster=<cluster>`** — Returns **both** current sources side by side (when present): derived `pmpAddress`, `anchorAddress`, and two arrays `pmp` and `anchor`, each with at most one entry including decoded version metadata and the full `content` string for the live IDL.
+**`GET /api/latest?programId=<address>&cluster=<cluster>`** — Returns **both** current sources side by side (when present): derived `pmpAddress`, `anchorAddress`, and two arrays `pmp` and `anchor`, each with at most one entry including decoded version metadata and the full `content` string for the live IDL. When the PMP IDL is hosted at a URL, `pmp` is empty and `pmpUrl` holds the URL.
+
+> The API never fetches URL-hosted IDLs (it passes `followUrlSources: false`), so it can't be used to make the server request arbitrary URLs. The web UI loads them in the visitor's browser instead, which works when the host allows cross-origin requests (for example `raw.githubusercontent.com`) and falls back to a link otherwise.
 
 > `content` is kept as the **raw on-chain string** (not parsed) on this endpoint and on `/api/history` — same reasoning as the CLI's `--latest` / `--history` modes (byte-stable hashing and diffing for indexers). `GET /api/idl` is the parsed/usable view.
 

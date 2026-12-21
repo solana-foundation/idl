@@ -17,7 +17,13 @@ import { inflate as pakoInflate } from 'pako';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { fetchAnchorIdl } from '../src/current-idl.js';
-import { DecompressedSizeError, inflate, inflateAutodetect, MAX_DECOMPRESSED_BYTES } from '../src/decompress.js';
+import {
+    DecompressedSizeError,
+    inflate,
+    inflateAutodetect,
+    MAX_DECOMPRESSED_BYTES,
+    readCapped,
+} from '../src/decompress.js';
 import { fetchLatestIdls } from '../src/latest-idl.js';
 import { PmpUrlSourceError, URL_FETCH_MAX_REDIRECTS, URL_FETCH_TIMEOUT_MS } from '../src/pmp-content.js';
 import { fetchPmpIdl, fetchPmpIdlFromBuffer, IDL_FALLBACK_PMP_AUTHORITIES } from '../src/pmp-idl.js';
@@ -35,6 +41,37 @@ const ZLIB_BOMB = new Uint8Array(deflateSync(Buffer.alloc(BOMB_PLAINTEXT_BYTES))
 const GZIP_BOMB = new Uint8Array(gzipSync(Buffer.alloc(BOMB_PLAINTEXT_BYTES)));
 
 const IDL = { instructions: [{ name: 'init' }], name: 'my-prog', version: '0.1.0' };
+
+describe('readCapped (shared by inflate and the URL fetch)', () => {
+    /** Serves `chunks` one per pull, then closes: a stream still open when the cap is hit, like a live download. */
+    function streamOf(...chunks: number[]) {
+        let cancelled = false;
+        const stream = new ReadableStream<Uint8Array>(
+            {
+                cancel() {
+                    cancelled = true;
+                },
+                pull(controller) {
+                    const n = chunks.shift();
+                    if (n === undefined) controller.close();
+                    else controller.enqueue(new Uint8Array(n).fill(1));
+                },
+            },
+            { highWaterMark: 0 },
+        );
+        return { stream, wasCancelled: () => cancelled };
+    }
+
+    test('joins chunks up to exactly the cap', async () => {
+        await expect(readCapped(streamOf(3, 4, 3).stream, 10)).resolves.toEqual(new Uint8Array(10).fill(1));
+    });
+
+    test('one byte over the cap cancels the stream and throws DecompressedSizeError', async () => {
+        const { stream, wasCancelled } = streamOf(3, 4, 4);
+        await expect(readCapped(stream, 10)).rejects.toBeInstanceOf(DecompressedSizeError);
+        expect(wasCancelled()).toBe(true);
+    });
+});
 
 describe('inflate (Anchor, DecompressionStream)', () => {
     test('round-trips zlib data under the cap', async () => {

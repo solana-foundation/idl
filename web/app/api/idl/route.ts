@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { Address, createSolanaRpc } from '@solana/kit';
-import { fetchIdlWrapped, parseIdl } from '@solana/idl';
+import { fetchIdlWrapped, parseIdl, PmpUrlSourceError } from '@solana/idl';
 import {
   envVarForCluster,
   parseCluster,
@@ -36,12 +36,28 @@ export async function GET(req: NextRequest) {
     const rpc = createSolanaRpc(rpcUrl);
     const addr = programId as Address;
 
-    const result = await fetchIdlWrapped(rpc, addr, { seed: 'idl' });
+    // Never fetch URL-hosted PMP content from the server: the URL is chosen by
+    // the program's owner, so following it would let anyone make this
+    // deployment request an address of their choosing. Such an IDL comes back
+    // as `corrupt` with a `PmpUrlSourceError` cause carrying the URL.
+    const result = await fetchIdlWrapped(rpc, addr, { followUrlSources: false, seed: 'idl' });
 
     if (result.status === 'absent') {
       return NextResponse.json(
         { error: 'No IDL found for this program (checked PMP and Anchor)' },
         { status: 404 },
+      );
+    }
+
+    if (result.status === 'corrupt' && result.cause instanceof PmpUrlSourceError) {
+      return NextResponse.json(
+        {
+          error: `The PMP IDL is hosted at ${result.cause.url}, which this server does not fetch`,
+          reason: result.reason,
+          source: result.source,
+          url: result.cause.url,
+        },
+        { status: 422 },
       );
     }
 

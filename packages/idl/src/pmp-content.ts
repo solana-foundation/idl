@@ -22,7 +22,7 @@ import {
 } from '@solana-program/program-metadata';
 import { type Address, assertAccountExists, fetchEncodedAccount, type ReadonlyUint8Array } from '@solana/kit';
 
-import { concatChunks, DecompressedSizeError, inflateAutodetect, MAX_DECOMPRESSED_BYTES } from './decompress.js';
+import { DecompressedSizeError, inflateAutodetect, MAX_DECOMPRESSED_BYTES, readCapped } from './decompress.js';
 import type { SolanaRpcClient } from './rpc.js';
 
 /** How long a `Url` data source fetch may take: every redirect hop, headers and body together. */
@@ -149,30 +149,15 @@ async function fetchUrlContent(rawUrl: string): Promise<string> {
             });
         }
 
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        if (response.body) {
-            const reader = response.body.getReader();
-            for (;;) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                total += value.byteLength;
-                if (total > MAX_DECOMPRESSED_BYTES) {
-                    await reader.cancel().catch(() => {});
-                    throw fail('size', 'the body is over the size cap', {
-                        cause: new DecompressedSizeError(MAX_DECOMPRESSED_BYTES),
-                    });
-                }
-                chunks.push(value);
-            }
-        }
-        if (total === 0) throw fail('empty', 'the response body is empty');
-        return new TextDecoder().decode(concatChunks(chunks, total));
+        const body = response.body ? await readCapped(response.body, MAX_DECOMPRESSED_BYTES) : new Uint8Array(0);
+        if (body.byteLength === 0) throw fail('empty', 'the response body is empty');
+        return new TextDecoder().decode(body);
     } catch (cause) {
         // Release a rejected download's connection now instead of at the timeout.
         // A no-op when the body was already read to the end, cancelled or errored.
         await response?.body?.cancel().catch(() => {});
         if (cause instanceof PmpUrlSourceError) throw cause;
+        if (cause instanceof DecompressedSizeError) throw fail('size', 'the body is over the size cap', { cause });
         const reason = cause instanceof Error ? cause.message : String(cause);
         const timedOut = signal.aborted || (cause as { name?: unknown } | null)?.name === 'TimeoutError';
         throw fail(timedOut ? 'timeout' : 'network', reason, { cause });

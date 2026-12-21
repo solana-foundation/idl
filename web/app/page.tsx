@@ -82,6 +82,8 @@ type CurrentIdlResponse = {
   /** false when the on-chain content isn't a usable IDL (then `idl` is the raw string). */
   valid?: boolean;
   reason?: 'json' | 'shape';
+  /** Set when the IDL is hosted at this URL and was loaded by the browser, not the server. */
+  hostedFrom?: string;
 };
 
 type LatestSnapshot = {
@@ -91,6 +93,8 @@ type LatestSnapshot = {
   /** false when `content` isn't usable JSON (annotated by /api/latest via parseIdl). */
   valid?: boolean;
   reason?: 'json' | 'shape';
+  /** Set when the IDL is hosted at this URL and was loaded by the browser, not the server. */
+  hostedFrom?: string;
 };
 
 type LatestResponse = {
@@ -99,7 +103,83 @@ type LatestResponse = {
   anchorAddress: string;
   pmp: LatestSnapshot[];
   anchor: LatestSnapshot[];
+  /** Set when the PMP IDL is hosted at a URL, which the server does not fetch. Owner-chosen: check the scheme before linking. */
+  pmpUrl?: string;
+  /** Client-side only: why the browser could not load `pmpUrl` either. */
+  pmpUrlError?: string;
 };
+
+// Mirrors of `@solana/idl`'s `URL_FETCH_TIMEOUT_MS`, `MAX_DECOMPRESSED_BYTES`
+// and `parseIdl`. Importing them would pull pako into this client bundle.
+const HOSTED_IDL_TIMEOUT_MS = 10_000;
+const HOSTED_IDL_MAX_BYTES = 32 * 1024 * 1024;
+
+function parseIdl(content: string): { ok: true; idl: unknown } | { ok: false; reason: 'json' | 'shape' } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return { ok: false, reason: 'json' };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { ok: false, reason: 'shape' };
+  return { idl: parsed, ok: true };
+}
+
+/**
+ * Load a URL-hosted PMP IDL in the visitor's browser. The server never fetches
+ * these (the URL is chosen by the program's owner, so fetching it server-side
+ * would make the deployment an open proxy), but the browser can, with the same
+ * limits the library applies: `https:` only, a timeout, and a size cap. No
+ * cookies or referrer are sent. Hosts without CORS headers fail here, and the
+ * UI falls back to a link.
+ */
+async function fetchHostedIdl(url: string): Promise<string> {
+  if (!isHttpsUrl(url)) throw new Error('only https URLs are loaded');
+  const res = await fetch(url, {
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+    signal: AbortSignal.timeout(HOSTED_IDL_TIMEOUT_MS),
+  });
+  if (!isHttpsUrl(res.url || url)) throw new Error('redirected to a non-https URL');
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (Number(res.headers.get('content-length')) > HOSTED_IDL_MAX_BYTES) throw new Error('the IDL is too large');
+  const text = await res.text();
+  if (text.length > HOSTED_IDL_MAX_BYTES) throw new Error('the IDL is too large');
+  if (!text) throw new Error('the response is empty');
+  return text;
+}
+
+function isHttpsUrl(url: string): boolean {
+  return /^https:\/\//i.test(url);
+}
+
+/** Why a browser fetch failed, in words; a CORS block surfaces as a bare TypeError. */
+function hostedFetchError(err: unknown): string {
+  if (err instanceof DOMException && err.name === 'TimeoutError') return 'the request timed out';
+  if (err instanceof TypeError) return 'the host does not allow loading it from this page (CORS) or is unreachable';
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Same `version` / `metadata.version` lookup the library's `fetchLatestIdls` does. */
+function idlVersion(idl: unknown): string | null {
+  if (!idl || typeof idl !== 'object') return null;
+  const o = idl as { version?: unknown; metadata?: { version?: unknown } };
+  const v = o.version ?? o.metadata?.version;
+  return typeof v === 'string' ? v : null;
+}
+
+/** Shown under a browser-loaded IDL: where it came from, and that the server did not fetch it. */
+function HostedFromNote({ url }: { url: string }) {
+  return (
+    <p className="text-[11px] text-zinc-500 break-all">
+      Hosted off-chain: loaded by your browser from{' '}
+      <a href={url} target="_blank" rel="noopener noreferrer nofollow" className="font-mono text-violet-300 underline underline-offset-2">
+        {url}
+      </a>
+      .
+    </p>
+  );
+}
 
 type SecurityTxtFields = {
   // Neodyme `.security.txt` keys
@@ -363,6 +443,7 @@ function CurrentIdlPanel({ data }: { data: CurrentIdlResponse }) {
         Same resolution as the CLI <code className="text-zinc-400">--current</code>: Program Metadata first (seed{' '}
         <code className="text-zinc-400">idl</code>), then Anchor.
       </p>
+      {data.hostedFrom && <HostedFromNote url={data.hostedFrom} />}
       {invalid && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-800/50 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
           <span aria-hidden className="mt-px">
@@ -407,12 +488,18 @@ function LatestTrackCard({
   rows,
   accent,
   fileSlug,
+  hostedUrl,
+  hostedError,
 }: {
   title: string;
   address: string;
   rows: LatestSnapshot[];
   accent: 'violet' | 'sky';
   fileSlug: string;
+  /** The URL the IDL is hosted at, when it was not loaded. */
+  hostedUrl?: string;
+  /** Why the browser could not load `hostedUrl`. */
+  hostedError?: string;
 }) {
   const ring = accent === 'violet' ? 'border-violet-900/40' : 'border-sky-900/40';
   const v = rows[0];
@@ -436,7 +523,25 @@ function LatestTrackCard({
         )}
       </div>
       <p className="text-[11px] font-mono text-zinc-500 break-all">{address}</p>
-      {!v ? (
+      {v?.hostedFrom && <HostedFromNote url={v.hostedFrom} />}
+      {!v && hostedUrl ? (
+        <p className="text-zinc-400 text-sm break-all">
+          This IDL is hosted off-chain at{' '}
+          {isHttpsUrl(hostedUrl) ? (
+            <a
+              href={hostedUrl}
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+              className="font-mono text-violet-300 underline underline-offset-2"
+            >
+              {hostedUrl}
+            </a>
+          ) : (
+            <span className="font-mono">{hostedUrl}</span>
+          )}
+          {hostedError ? `, which your browser could not load: ${hostedError}.` : ', which this site does not load.'}
+        </p>
+      ) : !v ? (
         <p className="text-zinc-500 text-sm italic">No on-chain IDL for this track.</p>
       ) : (
         <div className="space-y-2">
@@ -636,7 +741,15 @@ function LatestPanel({ data }: { data: LatestResponse }) {
         Fetches both PMP and Anchor IDL payloads in parallel (when present), with metadata account addresses.
       </p>
       <div className="grid gap-4 sm:grid-cols-2">
-        <LatestTrackCard title="Program Metadata (PMP)" address={data.pmpAddress} rows={data.pmp} accent="violet" fileSlug="pmp" />
+        <LatestTrackCard
+          title="Program Metadata (PMP)"
+          address={data.pmpAddress}
+          rows={data.pmp}
+          accent="violet"
+          fileSlug="pmp"
+          hostedUrl={data.pmpUrl}
+          hostedError={data.pmpUrlError}
+        />
         <LatestTrackCard title="Anchor IDL" address={data.anchorAddress} rows={data.anchor} accent="sky" fileSlug="anchor" />
       </div>
     </div>
@@ -697,8 +810,24 @@ export default function Home() {
           const res = await fetch(
             `/api/idl?programId=${encodeURIComponent(id)}&cluster=${c}`,
           );
-          const json = (await res.json()) as CurrentIdlResponse & { error?: string };
-          if (!res.ok) {
+          const json = (await res.json()) as CurrentIdlResponse & { error?: string; url?: string };
+          if (res.status === 422 && json.url) {
+            // The PMP IDL is hosted at a URL the server does not fetch: try it from the browser.
+            try {
+              const content = await fetchHostedIdl(json.url);
+              const parsed = parseIdl(content);
+              setCurrentData({
+                hostedFrom: json.url,
+                idl: parsed.ok ? parsed.idl : content,
+                programId: id,
+                reason: parsed.ok ? undefined : parsed.reason,
+                type: 'pmp',
+                valid: parsed.ok,
+              });
+            } catch (err) {
+              setError(`The PMP IDL is hosted at ${json.url}, and your browser could not load it: ${hostedFetchError(err)}`);
+            }
+          } else if (!res.ok) {
             setError(json.error ?? `HTTP ${res.status}`);
           } else {
             setCurrentData(json as CurrentIdlResponse);
@@ -710,6 +839,24 @@ export default function Home() {
           const json = (await res.json()) as LatestResponse & { error?: string };
           if (!res.ok) {
             setError(json.error ?? `HTTP ${res.status}`);
+          } else if (json.pmp.length === 0 && json.pmpUrl) {
+            // The PMP IDL is hosted at a URL the server does not fetch: try it from the browser.
+            const hostedUrl = json.pmpUrl;
+            try {
+              const content = await fetchHostedIdl(hostedUrl);
+              const parsed = parseIdl(content);
+              const snapshot: LatestSnapshot = {
+                content,
+                hostedFrom: hostedUrl,
+                reason: parsed.ok ? undefined : parsed.reason,
+                type: 'pmp',
+                valid: parsed.ok,
+                version: parsed.ok ? idlVersion(parsed.idl) : null,
+              };
+              setLatestData({ ...json, pmp: [snapshot] });
+            } catch (err) {
+              setLatestData({ ...json, pmpUrlError: hostedFetchError(err) });
+            }
           } else {
             setLatestData(json as LatestResponse);
           }

@@ -39,8 +39,7 @@ export class DecompressedSizeError extends Error {
     }
 }
 
-/** @internal Join `chunks` (totalling `total` bytes) into one array. */
-export function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
+function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
     const out = new Uint8Array(total);
     let offset = 0;
     for (const chunk of chunks) {
@@ -61,8 +60,20 @@ export function concatChunks(chunks: readonly Uint8Array[], total: number): Uint
  * {@link DecompressedSizeError} once the output passes `maxBytes`.
  */
 export async function inflate(data: Uint8Array, maxBytes: number = MAX_DECOMPRESSED_BYTES): Promise<Uint8Array> {
-    const reader = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+    return await readCapped(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate')), maxBytes);
+}
 
+/**
+ * Read `stream` to the end into one array, a chunk at a time. Once the running
+ * total passes `maxBytes` the stream is cancelled (stopping its producer, be it
+ * a decompressor or a download) and {@link DecompressedSizeError} is thrown.
+ * Errors from the stream itself propagate unchanged.
+ *
+ * Uses `getReader()` rather than `for await`, which Safari does not support on
+ * a `ReadableStream`.
+ */
+export async function readCapped(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<Uint8Array> {
+    const reader = stream.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
     for (;;) {
@@ -70,7 +81,6 @@ export async function inflate(data: Uint8Array, maxBytes: number = MAX_DECOMPRES
         if (done) break;
         total += value.byteLength;
         if (total > maxBytes) {
-            // Stop the decompressor; the size error is what the caller sees.
             await reader.cancel().catch(() => {});
             throw new DecompressedSizeError(maxBytes);
         }
