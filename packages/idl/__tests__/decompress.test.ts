@@ -12,7 +12,7 @@ import {
     packUrlData,
     PROGRAM_METADATA_PROGRAM_ADDRESS,
 } from '@solana-program/program-metadata';
-import { address } from '@solana/kit';
+import { address, getBase58Decoder } from '@solana/kit';
 import { inflate as pakoInflate } from 'pako';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
@@ -27,15 +27,14 @@ import {
 import { fetchLatestIdls } from '../src/latest-idl.js';
 import { PmpUrlSourceError, URL_FETCH_MAX_REDIRECTS, URL_FETCH_TIMEOUT_MS } from '../src/pmp-content.js';
 import { fetchPmpIdl, fetchPmpIdlFromBuffer, IDL_FALLBACK_PMP_AUTHORITIES } from '../src/pmp-idl.js';
-import { findPmpMetadataAddress } from '../src/program-metadata.js';
+import { findPmpMetadataAddress, reconstructPmpHistory } from '../src/program-metadata.js';
 import type { SolanaRpcClient } from '../src/rpc.js';
 
 const PROGRAM = address('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
 const SOME_BUFFER = address('BUYuxRfhCMWavaUWxhGtPP3ksKEDZxCD5gzknk3JfAya');
 const EXTERNAL = address('11111111111111111111111111111111');
 
-// A highly compressible payload just over the cap: zeros deflate ~1000:1, so
-// this is ~17 KiB on the wire and 17 MiB inflated.
+// A highly compressible payload 1 MiB over the cap: zeros deflate ~1000:1, so the wire size stays small.
 const BOMB_PLAINTEXT_BYTES = MAX_DECOMPRESSED_BYTES + 1024 * 1024;
 const ZLIB_BOMB = new Uint8Array(deflateSync(Buffer.alloc(BOMB_PLAINTEXT_BYTES)));
 const GZIP_BOMB = new Uint8Array(gzipSync(Buffer.alloc(BOMB_PLAINTEXT_BYTES)));
@@ -144,13 +143,95 @@ describe('decompression bombs surface as corrupt(payload), never a crash or a th
     });
 
     test.each([
-        ['zlib', Compression.Zlib, ZLIB_BOMB],
-        ['gzip', Compression.Gzip, GZIP_BOMB],
-    ])('fetchPmpIdl with a %s Direct payload', async (_name, compression, bomb) => {
-        const rpc = rpcReturning(metadataAccount({ compression, data: bomb, dataSource: DataSource.Direct }));
-        const out = await fetchPmpIdl(rpc, PROGRAM, { authority: null, seed: 'idl' });
+        [
+            'a zlib Direct payload',
+            () =>
+                rpcReturning(
+                    metadataAccount({ compression: Compression.Zlib, data: ZLIB_BOMB, dataSource: DataSource.Direct }),
+                ),
+        ],
+        [
+            'a gzip Direct payload',
+            () =>
+                rpcReturning(
+                    metadataAccount({ compression: Compression.Gzip, data: GZIP_BOMB, dataSource: DataSource.Direct }),
+                ),
+        ],
+        [
+            'a compressed Url payload',
+            () =>
+                rpcReturning(
+                    metadataAccount({ compression: Compression.Zlib, data: ZLIB_BOMB, dataSource: DataSource.Url }),
+                ),
+        ],
+        [
+            'an External account',
+            () => {
+                const packed = packExternalData({
+                    address: EXTERNAL,
+                    compression: Compression.Zlib,
+                    encoding: Encoding.Utf8,
+                });
+                const getAccountInfo = vi.fn((addr: string) => ({
+                    send: () =>
+                        Promise.resolve({
+                            value: addr === EXTERNAL ? accountValue(ZLIB_BOMB, PROGRAM) : metadataAccount(packed),
+                        }),
+                }));
+                return { getAccountInfo } as unknown as SolanaRpcClient;
+            },
+        ],
+    ])('fetchPmpIdl with %s', async (_name, makeRpc) => {
+        const out = await fetchPmpIdl(makeRpc(), PROGRAM, { authority: null, seed: 'idl' });
         expect(out).toMatchObject({ reason: 'payload', source: 'pmp', status: 'corrupt' });
         expect(out.status === 'corrupt' && out.cause).toBeInstanceOf(DecompressedSizeError);
+    });
+
+    test('reconstructPmpHistory replays a bomb version as decodedContent: null', async () => {
+        const metadataAddr = await findPmpMetadataAddress(PROGRAM, 'idl', null);
+        const seed = new Uint8Array(16);
+        seed.set(new TextEncoder().encode('idl'));
+        // Allocate, Write the bomb in 1 KiB chunks (base58 cost grows with the square of a chunk), then Initialize.
+        const writes = [];
+        for (let offset = 0; offset < ZLIB_BOMB.length; offset += 1024) {
+            const header = new Uint8Array(5);
+            new DataView(header.buffer).setUint32(1, offset, true);
+            writes.push(new Uint8Array([...header, ...ZLIB_BOMB.subarray(offset, offset + 1024)]));
+        }
+        const allocate = new Uint8Array([7, ...seed]);
+        const initialize = new Uint8Array([
+            1,
+            ...seed,
+            Encoding.Utf8,
+            Compression.Zlib,
+            Format.Json,
+            DataSource.Direct,
+        ]);
+        const tx = {
+            blockTime: 1n,
+            meta: { err: null },
+            slot: 1n,
+            transaction: {
+                message: {
+                    accountKeys: [metadataAddr, PROGRAM_METADATA_PROGRAM_ADDRESS],
+                    instructions: [allocate, ...writes, initialize].map(data => ({
+                        accounts: [0],
+                        data: getBase58Decoder().decode(data),
+                        programIdIndex: 1,
+                    })),
+                },
+            },
+        };
+        const rpc = {
+            getSignaturesForAddress: () => ({
+                send: () => Promise.resolve([{ blockTime: 1n, err: null, signature: '1'.repeat(88), slot: 1n }]),
+            }),
+            getTransaction: () => ({ send: () => Promise.resolve(tx) }),
+        } as unknown as SolanaRpcClient;
+
+        const [snapshot] = await reconstructPmpHistory(rpc, PROGRAM);
+        expect(snapshot?.state).toMatchObject({ dataLength: ZLIB_BOMB.length, dataSource: 0, discriminator: 2 });
+        expect(snapshot?.decodedContent).toBeNull();
     });
 
     test('fetchPmpIdlFromBuffer with an explicit zlib format', async () => {
@@ -236,7 +317,7 @@ describe('Url data sources are fetched with guard rails', () => {
         url: string,
         kind: PmpUrlSourceError['kind'],
     ) {
-        expect(out).toMatchObject({ reason: 'payload', source: 'pmp', status: 'corrupt' });
+        expect(out).toMatchObject({ reason: 'url', source: 'pmp', status: 'corrupt' });
         const cause = out.status === 'corrupt' ? out.cause : undefined;
         expect(cause).toBeInstanceOf(PmpUrlSourceError);
         expect(cause).toMatchObject({ kind, url });
@@ -305,6 +386,7 @@ describe('Url data sources are fetched with guard rails', () => {
     });
 
     test('https redirects are followed, each hop checked, up to the limit', async () => {
+        const timeout = vi.spyOn(AbortSignal, 'timeout');
         const fetchMock = stubFetch((_init, url) =>
             url.pathname === '/final.json'
                 ? new Response(JSON.stringify(IDL))
@@ -318,6 +400,8 @@ describe('Url data sources are fetched with guard rails', () => {
             'https://cdn.example.com/final.json',
         ]);
         expect(fetchMock.mock.calls.every(([, init]) => init?.redirect === 'manual')).toBe(true);
+        // One deadline for the whole chain, not one per hop.
+        expect(timeout).toHaveBeenCalledTimes(1);
     });
 
     test('a redirect to a non-https URL is never requested', async () => {
@@ -415,7 +499,29 @@ describe('Url data sources are fetched with guard rails', () => {
         }));
         const out = await fetchLatestIdls({ getAccountInfo } as unknown as SolanaRpcClient, PROGRAM);
         expect(out.pmpUrl).toBe('https://example.com/idl.json');
+        expect(out.pmpUrlError).toMatchObject({ kind: 'http-status', status: 503 });
         expect(out.pmpAddress).toBe(fallback);
+    });
+
+    test('fetchPmpIdl keeps a canonical URL corrupt over a fallback Direct corrupt', async () => {
+        const canonical = await findPmpMetadataAddress(PROGRAM, 'idl', null);
+        const fallback = await findPmpMetadataAddress(PROGRAM, 'idl', IDL_FALLBACK_PMP_AUTHORITIES[0]!);
+        const accounts: Record<string, unknown> = {
+            [canonical]: metadataAccount(packUrlData({ url: 'https://example.com/idl.json' })),
+            [fallback]: metadataAccount({
+                compression: Compression.Zlib,
+                data: new Uint8Array([1, 2, 3]),
+                dataSource: DataSource.Direct,
+            }),
+        };
+        const getAccountInfo = vi.fn((addr: string) => ({
+            send: () => Promise.resolve({ value: accounts[addr] ?? null }),
+        }));
+        const out = await fetchPmpIdl({ getAccountInfo } as unknown as SolanaRpcClient, PROGRAM, {
+            followUrlSources: false,
+        });
+        expect(getAccountInfo.mock.calls.map(([addr]) => addr)).toContain(fallback);
+        expect(out).toMatchObject({ address: canonical, reason: 'url', status: 'corrupt' });
     });
 
     test('fetchLatestIdls leaves pmpUrl unset for Direct content', async () => {

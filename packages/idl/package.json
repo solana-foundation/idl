@@ -63,7 +63,7 @@
     "dependencies": {
         "@solana-program/program-metadata": "^0.11.0",
         "commander": "^13.0.0",
-        "pako": "^2.1.0"
+        "pako": "^2.2.0"
     },
     "devDependencies": {
         "@solana/kit": "^8.5.0",

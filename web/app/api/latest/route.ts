@@ -38,7 +38,7 @@ export async function GET(req: NextRequest) {
 
     const rpc = createSolanaRpc(rpcUrl);
     // Never fetch URL-hosted PMP content from the server (the URL is chosen by
-    // the program's owner); `pmpUrl` reports it instead, for the UI to link.
+    // the program's owner); `pmpUrl` and `pmpUrlError` report it instead, for the UI to link.
     const result = await fetchLatestIdls(rpc, programId as Address, { followUrlSources: false });
 
     // Annotate each entry with JSON validity so the UI can flag a present-but-

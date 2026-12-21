@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { isAddress } from '@solana/kit';
 import Link from 'next/link';
 
@@ -90,7 +90,7 @@ type CurrentIdlResponse = {
    */
   pmpUrl?: string;
   /** Client-side only: why the browser could not load `pmpUrl`, so the Anchor IDL is shown instead. */
-  pmpUrlError?: string;
+  pmpUrlLoadError?: string;
 };
 
 type LatestSnapshot = {
@@ -113,8 +113,112 @@ type LatestResponse = {
   /** Set when the PMP IDL is hosted at a URL, which the server does not fetch. Owner-chosen: check the scheme before linking. */
   pmpUrl?: string;
   /** Client-side only: why the browser could not load `pmpUrl` either. */
-  pmpUrlError?: string;
+  pmpUrlLoadError?: string;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isOptional<T>(value: unknown, guard: (v: unknown) => v is T): value is T | undefined {
+  return value === undefined || guard(value);
+}
+
+const isString = (v: unknown): v is string => typeof v === 'string';
+const isBoolean = (v: unknown): v is boolean => typeof v === 'boolean';
+const isSource = (v: unknown): v is 'pmp' | 'anchor' => v === 'pmp' || v === 'anchor';
+const isValidationReason = (v: unknown): v is 'json' | 'shape' => v === 'json' || v === 'shape';
+
+/** An API error body's `error`, or the status when the body has none. */
+function apiErrorMessage(status: number, body: unknown): string {
+  return isRecord(body) && isString(body.error) ? body.error : `HTTP ${status}`;
+}
+
+/** Outcome of `GET /api/idl`: an IDL, a PMP IDL hosted at `url` for the browser to load, or a failure. */
+type CurrentIdlApiResult =
+  | { kind: 'idl'; data: CurrentIdlResponse }
+  | { kind: 'hosted'; url: string }
+  | { kind: 'error'; message: string };
+
+function parseCurrentIdlApiResponse(status: number, ok: boolean, body: unknown): CurrentIdlApiResult {
+  if (status === 422 && isRecord(body) && body.reason === 'url' && isString(body.url)) {
+    return { kind: 'hosted', url: body.url };
+  }
+  if (!ok) return { kind: 'error', message: apiErrorMessage(status, body) };
+  if (
+    !isRecord(body) ||
+    !isString(body.programId) ||
+    !isSource(body.type) ||
+    !('idl' in body) ||
+    !isOptional(body.valid, isBoolean) ||
+    !isOptional(body.reason, isValidationReason) ||
+    !isOptional(body.pmpUrl, isString)
+  ) {
+    return { kind: 'error', message: 'Unexpected response from /api/idl' };
+  }
+  return {
+    data: {
+      idl: body.idl,
+      pmpUrl: body.pmpUrl,
+      programId: body.programId,
+      reason: body.reason,
+      type: body.type,
+      valid: body.valid,
+    },
+    kind: 'idl',
+  };
+}
+
+function parseLatestSnapshot(value: unknown): LatestSnapshot | undefined {
+  if (
+    !isRecord(value) ||
+    !isSource(value.type) ||
+    !(value.version === null || isString(value.version)) ||
+    !isString(value.content) ||
+    !isOptional(value.valid, isBoolean) ||
+    !isOptional(value.reason, isValidationReason)
+  ) {
+    return undefined;
+  }
+  return { content: value.content, reason: value.reason, type: value.type, valid: value.valid, version: value.version };
+}
+
+function parseLatestSnapshots(value: unknown): LatestSnapshot[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const snapshots = value.map(parseLatestSnapshot);
+  return snapshots.every((s): s is LatestSnapshot => s !== undefined) ? snapshots : undefined;
+}
+
+/** Outcome of `GET /api/latest`: the side-by-side payload, or a failure. */
+type LatestApiResult = { kind: 'latest'; data: LatestResponse } | { kind: 'error'; message: string };
+
+function parseLatestApiResponse(status: number, ok: boolean, body: unknown): LatestApiResult {
+  if (!ok) return { kind: 'error', message: apiErrorMessage(status, body) };
+  const pmp = isRecord(body) ? parseLatestSnapshots(body.pmp) : undefined;
+  const anchor = isRecord(body) ? parseLatestSnapshots(body.anchor) : undefined;
+  if (
+    !isRecord(body) ||
+    !pmp ||
+    !anchor ||
+    !isString(body.programId) ||
+    !isString(body.pmpAddress) ||
+    !isString(body.anchorAddress) ||
+    !isOptional(body.pmpUrl, isString)
+  ) {
+    return { kind: 'error', message: 'Unexpected response from /api/latest' };
+  }
+  return {
+    data: {
+      anchor,
+      anchorAddress: body.anchorAddress,
+      pmp,
+      pmpAddress: body.pmpAddress,
+      pmpUrl: body.pmpUrl,
+      programId: body.programId,
+    },
+    kind: 'latest',
+  };
+}
 
 // Local copies of `@solana/idl`'s `URL_FETCH_TIMEOUT_MS`, `MAX_DECOMPRESSED_BYTES`,
 // `readCapped` and `parseIdl`. The package ships as one bundle that imports
@@ -226,6 +330,22 @@ function idlVersion(idl: unknown): string | null {
   const o = idl as { version?: unknown; metadata?: { version?: unknown } };
   const v = o.version ?? o.metadata?.version;
   return typeof v === 'string' ? v : null;
+}
+
+/** An owner-chosen URL: a link only when it is `https:`, plain text otherwise. */
+function OffChainUrl({ url }: { url: string }) {
+  return isHttpsUrl(url) ? (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer nofollow"
+      className="font-mono text-violet-300 underline underline-offset-2"
+    >
+      {url}
+    </a>
+  ) : (
+    <span className="font-mono">{url}</span>
+  );
 }
 
 /** Shown under a browser-loaded IDL: where it came from, and that the server did not fetch it. */
@@ -504,22 +624,10 @@ function CurrentIdlPanel({ data }: { data: CurrentIdlResponse }) {
         <code className="text-zinc-400">idl</code>), then Anchor.
       </p>
       {data.hostedFrom && <HostedFromNote url={data.hostedFrom} />}
-      {data.pmpUrl && data.pmpUrlError && (
+      {data.pmpUrl && data.pmpUrlLoadError && (
         <p className="text-[11px] text-amber-300/90 break-all">
           ⚠ Showing the Anchor IDL. The program&apos;s preferred PMP IDL is hosted off-chain at{' '}
-          {isHttpsUrl(data.pmpUrl) ? (
-            <a
-              href={data.pmpUrl}
-              target="_blank"
-              rel="noopener noreferrer nofollow"
-              className="font-mono text-violet-300 underline underline-offset-2"
-            >
-              {data.pmpUrl}
-            </a>
-          ) : (
-            <span className="font-mono">{data.pmpUrl}</span>
-          )}
-          , and your browser could not load it: {data.pmpUrlError}.
+          <OffChainUrl url={data.pmpUrl} />, and your browser could not load it: {data.pmpUrlLoadError}.
         </p>
       )}
       {invalid && (
@@ -604,19 +712,7 @@ function LatestTrackCard({
       {v?.hostedFrom && <HostedFromNote url={v.hostedFrom} />}
       {!v && hostedUrl ? (
         <p className="text-zinc-400 text-sm break-all">
-          This IDL is hosted off-chain at{' '}
-          {isHttpsUrl(hostedUrl) ? (
-            <a
-              href={hostedUrl}
-              target="_blank"
-              rel="noopener noreferrer nofollow"
-              className="font-mono text-violet-300 underline underline-offset-2"
-            >
-              {hostedUrl}
-            </a>
-          ) : (
-            <span className="font-mono">{hostedUrl}</span>
-          )}
+          This IDL is hosted off-chain at <OffChainUrl url={hostedUrl} />
           {hostedError ? `, which your browser could not load: ${hostedError}.` : ', which this site does not load.'}
         </p>
       ) : !v ? (
@@ -826,7 +922,7 @@ function LatestPanel({ data }: { data: LatestResponse }) {
           accent="violet"
           fileSlug="pmp"
           hostedUrl={data.pmpUrl}
-          hostedError={data.pmpUrlError}
+          hostedError={data.pmpUrlLoadError}
         />
         <LatestTrackCard title="Anchor IDL" address={data.anchorAddress} rows={data.anchor} accent="sky" fileSlug="anchor" />
       </div>
@@ -843,7 +939,7 @@ export default function Home() {
   const [latestData, setLatestData] = useState<LatestResponse | null>(null);
   const [historyData, setHistoryData] = useState<HistoryResponse | null>(null);
   const [securityData, setSecurityData] = useState<SecurityTxtResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ReactNode>(null);
 
   // Latest committed query inputs, mirrored into refs so `search` can read the
   // current values without closing over them — that keeps `search` a *stable*
@@ -888,39 +984,46 @@ export default function Home() {
           const res = await fetch(
             `/api/idl?programId=${encodeURIComponent(id)}&cluster=${c}`,
           );
-          const json = (await res.json()) as CurrentIdlResponse & { error?: string; url?: string };
-          if (res.status === 422 && json.url) {
+          const result = parseCurrentIdlApiResponse(res.status, res.ok, await res.json());
+          if (result.kind === 'hosted') {
             // The PMP IDL is hosted at a URL the server does not fetch, and there
             // is no Anchor IDL to fall back to: try the URL from the browser.
+            const hostedUrl = result.url;
             try {
-              setCurrentData(await loadHostedCurrentIdl(json.url, id));
+              setCurrentData(await loadHostedCurrentIdl(hostedUrl, id));
             } catch (err) {
-              setError(`The PMP IDL is hosted at ${json.url}, and your browser could not load it: ${hostedFetchError(err)}`);
+              setError(
+                <span className="break-all">
+                  The PMP IDL is hosted at <OffChainUrl url={hostedUrl} />, and your browser could not load it:{' '}
+                  {hostedFetchError(err)}
+                </span>,
+              );
             }
-          } else if (!res.ok) {
-            setError(json.error ?? `HTTP ${res.status}`);
-          } else if (json.pmpUrl) {
+          } else if (result.kind === 'error') {
+            setError(result.message);
+          } else if (result.data.pmpUrl) {
             // An Anchor IDL came back, but the preferred PMP IDL is hosted at a
             // URL: try it from the browser first, and keep Anchor if it fails.
-            const anchor = json as CurrentIdlResponse;
+            const anchor = result.data;
             try {
-              setCurrentData(await loadHostedCurrentIdl(json.pmpUrl, id));
+              setCurrentData(await loadHostedCurrentIdl(result.data.pmpUrl, id));
             } catch (err) {
-              setCurrentData({ ...anchor, pmpUrlError: hostedFetchError(err) });
+              setCurrentData({ ...anchor, pmpUrlLoadError: hostedFetchError(err) });
             }
           } else {
-            setCurrentData(json as CurrentIdlResponse);
+            setCurrentData(result.data);
           }
         } else if (m === 'latest') {
           const res = await fetch(
             `/api/latest?programId=${encodeURIComponent(id)}&cluster=${c}`,
           );
-          const json = (await res.json()) as LatestResponse & { error?: string };
-          if (!res.ok) {
-            setError(json.error ?? `HTTP ${res.status}`);
-          } else if (json.pmp.length === 0 && json.pmpUrl) {
+          const result = parseLatestApiResponse(res.status, res.ok, await res.json());
+          if (result.kind === 'error') {
+            setError(result.message);
+          } else if (result.data.pmp.length === 0 && result.data.pmpUrl) {
             // The PMP IDL is hosted at a URL the server does not fetch: try it from the browser.
-            const hostedUrl = json.pmpUrl;
+            const json = result.data;
+            const hostedUrl = result.data.pmpUrl;
             try {
               const content = await fetchHostedIdl(hostedUrl);
               const parsed = parseIdl(content);
@@ -934,10 +1037,10 @@ export default function Home() {
               };
               setLatestData({ ...json, pmp: [snapshot] });
             } catch (err) {
-              setLatestData({ ...json, pmpUrlError: hostedFetchError(err) });
+              setLatestData({ ...json, pmpUrlLoadError: hostedFetchError(err) });
             }
           } else {
-            setLatestData(json as LatestResponse);
+            setLatestData(result.data);
           }
         } else if (m === 'security') {
           const res = await fetch(

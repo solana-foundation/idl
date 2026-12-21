@@ -20,7 +20,8 @@ import {
 // ─── Decode failures (bytes) ─────────────────────────────────────────────────
 
 /**
- * Why on-chain *bytes* couldn't be decoded — a byte-level failure. Distinct
+ * Why on-chain *bytes* couldn't be decoded — a byte-level failure, or (`'url'`)
+ * why URL-hosted PMP content was not retrieved. Distinct
  * from {@link IdlValidationReason}, which is about decoded *content* not being
  * a usable IDL. Note `'json'` is **not** here: content that decodes but isn't
  * JSON is an `ok` result (the raw bytes are preserved), surfaced later as a
@@ -40,12 +41,19 @@ export type IdlDecodeReason =
      * candidate encoding/compression yielded a non-empty string.) The underlying
      * error, when there is one, is on `cause`.
      */
-    | 'payload';
+    | 'payload'
+    /**
+     * PMP only: the content is hosted at a URL and was not retrieved (opted
+     * out, refused, or the fetch failed). No bytes were decoded; `cause` is a
+     * `PmpUrlSourceError` with the `url` and a `kind`.
+     */
+    | 'url';
 
 /**
  * Thrown when an IDL account **exists on-chain but its bytes can't be decoded**
  * — corrupt/partial writes, truncated buffers, or non-IDL data parked at the
- * derived address (a byte-level failure: `'framing'` or `'payload'`).
+ * derived address (a byte-level failure: `'framing'` or `'payload'`), or when
+ * a PMP IDL is hosted at a URL that was not retrieved (`'url'`).
  *
  * This is deliberately distinct from a `null` return (no IDL published), from
  * an {@link IdlValidationError} (bytes decoded but the content isn't a usable

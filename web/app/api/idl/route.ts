@@ -39,7 +39,7 @@ export async function GET(req: NextRequest) {
     // Never fetch URL-hosted PMP content from the server: the URL is chosen by
     // the program's owner, so following it would let anyone make this
     // deployment request an address of their choosing. Such an IDL comes back
-    // as `corrupt` with a `PmpUrlSourceError` cause carrying the URL.
+    // as `corrupt` (`'url'`) with a `PmpUrlSourceError` cause carrying the URL.
     //
     // Same PMP → Anchor resolution as `fetchIdlWrapped`, spelled out so a
     // URL-hosted PMP IDL is not lost when Anchor also has one: the URL goes
@@ -59,7 +59,8 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    if (result.status === 'corrupt' && result.cause instanceof PmpUrlSourceError) {
+    // `reason: 'url'` is the discriminant the browser branches on to load `url` itself.
+    if (result.status === 'corrupt' && result.reason === 'url' && result.cause instanceof PmpUrlSourceError) {
       return NextResponse.json(
         {
           error: `The PMP IDL is hosted at ${result.cause.url}, which this server does not fetch`,
