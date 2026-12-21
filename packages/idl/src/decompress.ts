@@ -39,7 +39,8 @@ export class DecompressedSizeError extends Error {
     }
 }
 
-function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
+/** @internal Join `chunks` (totalling `total` bytes) into one array. */
+export function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
     const out = new Uint8Array(total);
     let offset = 0;
     for (const chunk of chunks) {
@@ -96,7 +97,9 @@ export function inflateAutodetect(data: Uint8Array, maxBytes: number = MAX_DECOM
         if (total > maxBytes) throw new DecompressedSizeError(maxBytes);
         chunks.push(chunk);
     };
-    inflator.push(data);
+    // `true` (Z_FINISH) marks this as the whole input, so a stream that ends
+    // early is an error rather than a silently short (or empty) result.
+    inflator.push(data, true);
     if (inflator.err) throw new Error(inflator.msg || `inflate failed (zlib code ${inflator.err})`);
     return concatChunks(chunks, total);
 }

@@ -7,9 +7,15 @@ import {
     SOLANA_ERROR__ACCOUNTS__FAILED_TO_DECODE_ACCOUNT,
 } from '@solana/kit';
 
+import { DecompressedSizeError } from './decompress.js';
 import type { IdlDecodeReason } from './errors.js';
 import type { IdlResult, PmpIdlResult } from './idl-result.js';
-import { fetchPmpMetadataContent, type PmpContentOptions, unpackPmpDirectData } from './pmp-content.js';
+import {
+    fetchPmpMetadataContent,
+    type PmpContentOptions,
+    PmpUrlSourceError,
+    unpackPmpDirectData,
+} from './pmp-content.js';
 import { findPmpMetadataAddress } from './program-metadata.js';
 import type { SolanaRpcClient } from './rpc.js';
 
@@ -114,9 +120,10 @@ async function fetchPmpContent(
  * a `corrupt` is only reported if no later lookup yields `ok`.
  *
  * Content hosted at a URL (`DataSource.Url`) is fetched over `https:` only,
- * with no redirects, a timeout and a size cap; pass `followUrlSources: false`
- * to never fetch it (recommended on servers). URL content that isn't retrieved
- * is a `corrupt` result whose `cause` is a `PmpUrlSourceError` with the `url`.
+ * following up to `URL_FETCH_MAX_REDIRECTS` `https:` redirects, with a timeout
+ * and a size cap; pass `followUrlSources: false` to never fetch it
+ * (recommended on servers). URL content that isn't retrieved is a `corrupt`
+ * result whose `cause` is a `PmpUrlSourceError` with the `url` and a `kind`.
  *
  * **Throws only on RPC failure.** A transport/server error from the RPC
  * propagates (classify it with `classifyRpcError`); every data outcome is a
@@ -144,7 +151,9 @@ export async function fetchPmpIdl(
                 status: 'ok',
             };
         }
-        if (outcome.status === 'corrupt' && !corrupt) {
+        // Keep the first corrupt outcome, unless a later one carries a URL the
+        // caller can still follow (surfaced as `pmpUrl` by `fetchLatestIdls`).
+        if (outcome.status === 'corrupt' && (!corrupt || (!hasUrlCause(corrupt) && hasUrlCause(outcome)))) {
             corrupt = {
                 address: lookup.address,
                 authority: lookup.authority,
@@ -159,6 +168,10 @@ export async function fetchPmpIdl(
     // Nothing found under any lookup: report `absent` at the canonical address
     // (lookups[0]) — the primary place the IDL would live.
     return corrupt ?? { address: lookups[0]!.address, status: 'absent' };
+}
+
+function hasUrlCause(result: { cause?: unknown }): boolean {
+    return result.cause instanceof PmpUrlSourceError;
 }
 
 /**
@@ -229,8 +242,11 @@ export function decodePmpIdlFromBufferAccount(
         try {
             const content = unpackPmpDirectData({ compression, data, encoding });
             if (content.length > 0) return { content, ok: true };
-        } catch {
-            // Try the next candidate
+        } catch (cause) {
+            // An over-cap payload did decompress as this candidate: report it,
+            // rather than let `Compression.None` accept the compressed bytes.
+            if (cause instanceof DecompressedSizeError) return { cause, ok: false, reason: 'payload' };
+            // Otherwise try the next candidate
         }
     }
 

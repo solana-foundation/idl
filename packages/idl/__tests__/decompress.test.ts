@@ -19,8 +19,9 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import { fetchAnchorIdl } from '../src/current-idl.js';
 import { DecompressedSizeError, inflate, inflateAutodetect, MAX_DECOMPRESSED_BYTES } from '../src/decompress.js';
 import { fetchLatestIdls } from '../src/latest-idl.js';
-import { PmpUrlSourceError, URL_FETCH_TIMEOUT_MS } from '../src/pmp-content.js';
-import { fetchPmpIdl, fetchPmpIdlFromBuffer } from '../src/pmp-idl.js';
+import { PmpUrlSourceError, URL_FETCH_MAX_REDIRECTS, URL_FETCH_TIMEOUT_MS } from '../src/pmp-content.js';
+import { fetchPmpIdl, fetchPmpIdlFromBuffer, IDL_FALLBACK_PMP_AUTHORITIES } from '../src/pmp-idl.js';
+import { findPmpMetadataAddress } from '../src/program-metadata.js';
 import type { SolanaRpcClient } from '../src/rpc.js';
 
 const PROGRAM = address('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
@@ -86,6 +87,16 @@ describe('inflateAutodetect (PMP, pako)', () => {
     test('still throws on malformed input', () => {
         expect(() => inflateAutodetect(new Uint8Array([1, 2, 3, 4]))).toThrow();
     });
+
+    test('throws on a truncated zlib or gzip stream, like pako.inflate', () => {
+        const json = JSON.stringify({ ...IDL, docs: 'x'.repeat(50_000) });
+        for (const full of [deflateSync(json), gzipSync(json)]) {
+            const truncated = new Uint8Array(full.subarray(0, full.length - 8));
+            expect(() => pakoInflate(truncated)).toThrow();
+            expect(() => inflateAutodetect(truncated)).toThrow();
+            expect(() => inflateAutodetect(truncated)).not.toThrow(DecompressedSizeError);
+        }
+    });
 });
 
 describe('decompression bombs surface as corrupt(payload), never a crash or a throw', () => {
@@ -112,12 +123,21 @@ describe('decompression bombs surface as corrupt(payload), never a crash or a th
         expect(out).toMatchObject({ reason: 'payload', source: 'pmp', status: 'corrupt' });
     });
 
-    test('fetchPmpIdlFromBuffer with default candidates never returns the inflated payload', async () => {
-        // zlib and gzip both hit the cap; the plain-UTF-8 fallback then decodes the
-        // compressed bytes as-is (the documented best-effort behaviour), so the
-        // content is only as large as the account itself.
+    test('fetchPmpIdlFromBuffer with default candidates stops at the cap instead of falling back', async () => {
+        // The plain-UTF-8 candidate would otherwise accept the compressed bytes as the IDL text.
         const out = await fetchPmpIdlFromBuffer(rpcReturning(pmpBufferAccount(ZLIB_BOMB)), SOME_BUFFER);
-        expect(out.status === 'ok' && out.content.length).toBeLessThanOrEqual(ZLIB_BOMB.length);
+        expect(out).toMatchObject({ reason: 'payload', source: 'pmp', status: 'corrupt' });
+        expect(out.status === 'corrupt' && out.cause).toBeInstanceOf(DecompressedSizeError);
+    });
+
+    test('a truncated Direct payload is corrupt, not absent or partial', async () => {
+        const full = deflateSync(JSON.stringify(IDL));
+        const truncated = new Uint8Array(full.subarray(0, full.length - 4));
+        const rpc = rpcReturning(
+            metadataAccount({ compression: Compression.Zlib, data: truncated, dataSource: DataSource.Direct }),
+        );
+        const out = await fetchPmpIdl(rpc, PROGRAM, { authority: null, seed: 'idl' });
+        expect(out).toMatchObject({ reason: 'payload', source: 'pmp', status: 'corrupt' });
     });
 });
 
@@ -132,12 +152,12 @@ describe('fetchPmpIdl keeps resolving every data source', () => {
         expect(out.status === 'ok' && JSON.parse(out.content)).toEqual(IDL);
     });
 
-    test('Url (the compressed URL is decompressed, then fetched without following redirects)', async () => {
+    test('Url (the compressed URL is decompressed, then fetched with redirects handled by hand)', async () => {
         const fetchMock = stubFetch(() => new Response(JSON.stringify(IDL)));
         const packed = packUrlData({ url: 'https://example.com/idl.json' });
         const out = await fetchPmpIdl(rpcReturning(metadataAccount(packed)), PROGRAM, { authority: null, seed: 'idl' });
         expect(String(fetchMock.mock.calls[0]?.[0])).toBe('https://example.com/idl.json');
-        expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ redirect: 'error' });
+        expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ redirect: 'manual' });
         expect(out.status === 'ok' && JSON.parse(out.content)).toEqual(IDL);
     });
 
@@ -174,34 +194,46 @@ describe('Url data sources are fetched with guard rails', () => {
         return await fetchPmpIdl(rpc, PROGRAM, { authority: null, seed: 'idl', ...options });
     }
 
-    function expectUrlCause(out: Awaited<ReturnType<typeof fetchPmpIdl>>, url: string) {
+    function expectUrlCause(
+        out: Awaited<ReturnType<typeof fetchPmpIdl>>,
+        url: string,
+        kind: PmpUrlSourceError['kind'],
+    ) {
         expect(out).toMatchObject({ reason: 'payload', source: 'pmp', status: 'corrupt' });
         const cause = out.status === 'corrupt' ? out.cause : undefined;
         expect(cause).toBeInstanceOf(PmpUrlSourceError);
-        expect((cause as PmpUrlSourceError).url).toBe(url);
+        expect(cause).toMatchObject({ kind, url });
+        return cause as PmpUrlSourceError;
     }
 
-    test.each(['http://localhost:3000/api/v1/changes', 'file:///etc/passwd', 'not a url'])(
-        'never requests a non-https URL: %s',
-        async url => {
-            const fetchMock = stubFetch(() => new Response('{}'));
-            expectUrlCause(await resolveUrl(url), url);
-            expect(fetchMock).not.toHaveBeenCalled();
-        },
-    );
+    test.each([
+        ['http://localhost:3000/api/v1/changes', 'protocol'],
+        ['file:///etc/passwd', 'protocol'],
+        ['not a url', 'invalid-url'],
+    ] as const)('never requests a non-https URL: %s', async (url, kind) => {
+        const fetchMock = stubFetch(() => new Response('{}'));
+        expectUrlCause(await resolveUrl(url), url, kind);
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
 
     test('followUrlSources: false never fetches, and reports the URL', async () => {
         const fetchMock = stubFetch(() => new Response(JSON.stringify(IDL)));
         expectUrlCause(
             await resolveUrl('https://example.com/idl.json', { followUrlSources: false }),
             'https://example.com/idl.json',
+            'disabled',
         );
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
     test('a non-2xx response is not taken as content', async () => {
         stubFetch(() => new Response('404: Not Found', { status: 404 }));
-        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json');
+        const cause = expectUrlCause(
+            await resolveUrl('https://example.com/idl.json'),
+            'https://example.com/idl.json',
+            'http-status',
+        );
+        expect(cause.status).toBe(404);
     });
 
     test('a body over the size cap is rejected, even without a content-length', async () => {
@@ -215,22 +247,69 @@ describe('Url data sources are fetched with guard rails', () => {
         });
         stubFetch(() => new Response(endless));
         const out = await resolveUrl('https://example.com/huge.json');
-        expectUrlCause(out, 'https://example.com/huge.json');
+        expectUrlCause(out, 'https://example.com/huge.json', 'size');
         expect(out.status === 'corrupt' && (out.cause as Error).cause).toBeInstanceOf(DecompressedSizeError);
         expect(sent).toBeLessThan(MAX_DECOMPRESSED_BYTES + 4 * chunk.length);
     });
 
-    test('a failed fetch (redirect, network error) is reported with the URL', async () => {
+    test('a failed fetch (DNS, TLS, connection reset) is reported with the URL', async () => {
         stubFetch(() => {
             throw new TypeError('fetch failed');
         });
-        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json');
+        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json', 'network');
     });
 
     test.each([
-        ['a non-2xx status', { status: 500 }],
-        ['an oversized content-length', { headers: { 'content-length': String(MAX_DECOMPRESSED_BYTES + 1) } }],
-    ])('the body of a response rejected for %s is cancelled', async (_name, init) => {
+        ['204 No Content', () => new Response(null, { status: 204 })],
+        ['200 with an empty body', () => new Response('')],
+    ])('an empty response (%s) is corrupt with the URL, not absent', async (_name, respond) => {
+        stubFetch(respond);
+        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json', 'empty');
+    });
+
+    test('https redirects are followed, each hop checked, up to the limit', async () => {
+        const fetchMock = stubFetch((_init, url) =>
+            url.pathname === '/final.json'
+                ? new Response(JSON.stringify(IDL))
+                : redirectTo(url.pathname === '/start' ? '/middle' : 'https://cdn.example.com/final.json'),
+        );
+        const out = await resolveUrl('https://example.com/start');
+        expect(out.status === 'ok' && JSON.parse(out.content)).toEqual(IDL);
+        expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+            'https://example.com/start',
+            'https://example.com/middle',
+            'https://cdn.example.com/final.json',
+        ]);
+        expect(fetchMock.mock.calls.every(([, init]) => init?.redirect === 'manual')).toBe(true);
+    });
+
+    test('a redirect to a non-https URL is never requested', async () => {
+        const fetchMock = stubFetch(() => redirectTo('http://169.254.169.254/latest/meta-data'));
+        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json', 'protocol');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    test('a redirect loop stops after the limit', async () => {
+        const fetchMock = stubFetch(() => redirectTo('/again'));
+        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json', 'redirect');
+        expect(fetchMock).toHaveBeenCalledTimes(URL_FETCH_MAX_REDIRECTS + 1);
+    });
+
+    test('a redirect without a Location header is rejected', async () => {
+        stubFetch(() => new Response(null, { status: 302 }));
+        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json', 'redirect');
+    });
+
+    test('an opaque redirect (browsers) is rejected, since its target is hidden', async () => {
+        const opaque = { body: null, headers: new Headers(), ok: false, status: 0, type: 'opaqueredirect' };
+        stubFetch(() => opaque as unknown as Response);
+        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json', 'redirect');
+    });
+
+    test.each([
+        ['a non-2xx status', { status: 500 }, 'http-status'],
+        ['an oversized content-length', { headers: { 'content-length': String(MAX_DECOMPRESSED_BYTES + 1) } }, 'size'],
+    ] as const)('the body of a response rejected for %s is cancelled', async (_name, init, kind) => {
         let cancelled = false;
         const body = new ReadableStream<Uint8Array>({
             cancel() {
@@ -238,7 +317,7 @@ describe('Url data sources are fetched with guard rails', () => {
             },
         });
         stubFetch(() => new Response(body, init));
-        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json');
+        expectUrlCause(await resolveUrl('https://example.com/idl.json'), 'https://example.com/idl.json', kind);
         expect(cancelled).toBe(true);
     });
 
@@ -252,7 +331,7 @@ describe('Url data sources are fetched with guard rails', () => {
         );
         const out = await resolveUrl('https://example.com/idl.json');
         expect(timeout).toHaveBeenCalledWith(URL_FETCH_TIMEOUT_MS);
-        expectUrlCause(out, 'https://example.com/idl.json');
+        expectUrlCause(out, 'https://example.com/idl.json', 'timeout');
         expect(out.status === 'corrupt' && (out.cause as Error).cause).toMatchObject({ name: 'TimeoutError' });
     });
 
@@ -269,7 +348,7 @@ describe('Url data sources are fetched with guard rails', () => {
             return new Response(stalled);
         });
         const out = await resolveUrl('https://example.com/idl.json');
-        expectUrlCause(out, 'https://example.com/idl.json');
+        expectUrlCause(out, 'https://example.com/idl.json', 'timeout');
         expect(out.status === 'corrupt' && (out.cause as Error).cause).toMatchObject({ name: 'TimeoutError' });
     });
 
@@ -282,6 +361,26 @@ describe('Url data sources are fetched with guard rails', () => {
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    test("fetchLatestIdls exposes a fallback authority's URL when the canonical account is corrupt", async () => {
+        stubFetch(() => new Response('', { status: 503 }));
+        const canonical = await findPmpMetadataAddress(PROGRAM, 'idl', null);
+        const fallback = await findPmpMetadataAddress(PROGRAM, 'idl', IDL_FALLBACK_PMP_AUTHORITIES[0]!);
+        const accounts: Record<string, unknown> = {
+            [canonical]: metadataAccount({
+                compression: Compression.Zlib,
+                data: new Uint8Array([1, 2, 3]),
+                dataSource: DataSource.Direct,
+            }),
+            [fallback]: metadataAccount(packUrlData({ url: 'https://example.com/idl.json' })),
+        };
+        const getAccountInfo = vi.fn((addr: string) => ({
+            send: () => Promise.resolve({ value: accounts[addr] ?? null }),
+        }));
+        const out = await fetchLatestIdls({ getAccountInfo } as unknown as SolanaRpcClient, PROGRAM);
+        expect(out.pmpUrl).toBe('https://example.com/idl.json');
+        expect(out.pmpAddress).toBe(fallback);
+    });
+
     test('fetchLatestIdls leaves pmpUrl unset for Direct content', async () => {
         const rpc = rpcReturning(metadataAccount(packDirectData({ content: JSON.stringify(IDL) })));
         const out = await fetchLatestIdls(rpc, PROGRAM, { followUrlSources: false });
@@ -292,10 +391,17 @@ describe('Url data sources are fetched with guard rails', () => {
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
-function stubFetch(respond: (init?: RequestInit) => Response | Promise<Response>) {
-    const fetchMock = vi.fn((_url: unknown, init?: RequestInit) => Promise.resolve().then(() => respond(init)));
+function stubFetch(respond: (init: RequestInit | undefined, url: URL) => Response | Promise<Response>) {
+    const fetchMock = vi.fn((url: string | URL, init?: RequestInit) =>
+        Promise.resolve().then(() => respond(init, new URL(url))),
+    );
     vi.stubGlobal('fetch', fetchMock);
     return fetchMock;
+}
+
+/** A 302 to `location`, as `fetch(url, { redirect: 'manual' })` returns it in Node. */
+function redirectTo(location: string) {
+    return new Response(null, { headers: { location }, status: 302 });
 }
 
 /** Make the URL fetch time out after `ms` instead of {@link URL_FETCH_TIMEOUT_MS}, so timeout tests run fast. */

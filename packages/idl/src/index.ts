@@ -16,8 +16,8 @@ export { classifyRpcError, IdlDecodeError, IdlValidationError, isTransientRpcErr
 export type { IdlDecodeReason, IdlValidationReason, RpcErrorClass } from './errors.js';
 
 export { DecompressedSizeError, MAX_DECOMPRESSED_BYTES } from './decompress.js';
-export { PmpUrlSourceError, URL_FETCH_TIMEOUT_MS } from './pmp-content.js';
-export type { PmpContentOptions } from './pmp-content.js';
+export { PmpUrlSourceError, URL_FETCH_MAX_REDIRECTS, URL_FETCH_TIMEOUT_MS } from './pmp-content.js';
+export type { PmpContentOptions, PmpUrlSourceErrorKind } from './pmp-content.js';
 
 export { buildPmpIdlLookups, fetchPmpIdl, fetchPmpIdlFromBuffer, IDL_FALLBACK_PMP_AUTHORITIES } from './pmp-idl.js';
 export type { PmpDecodeFormat, PmpIdlLookup } from './pmp-idl.js';
