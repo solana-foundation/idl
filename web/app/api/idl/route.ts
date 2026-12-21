@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { Address, createSolanaRpc } from '@solana/kit';
-import { fetchIdlWrapped, parseIdl, PmpUrlSourceError } from '@solana/idl';
+import { fetchAnchorIdl, fetchPmpIdl, type FetchIdlResult, parseIdl, PmpUrlSourceError } from '@solana/idl';
 import {
   envVarForCluster,
   parseCluster,
@@ -40,7 +40,17 @@ export async function GET(req: NextRequest) {
     // the program's owner, so following it would let anyone make this
     // deployment request an address of their choosing. Such an IDL comes back
     // as `corrupt` with a `PmpUrlSourceError` cause carrying the URL.
-    const result = await fetchIdlWrapped(rpc, addr, { followUrlSources: false, seed: 'idl' });
+    //
+    // Same PMP → Anchor resolution as `fetchIdlWrapped`, spelled out so a
+    // URL-hosted PMP IDL is not lost when Anchor also has one: the URL goes
+    // back as `pmpUrl` with the Anchor result, and the browser tries it first.
+    const pmp = await fetchPmpIdl(rpc, addr, { followUrlSources: false, seed: 'idl' });
+    const pmpUrl = pmp.status === 'corrupt' && pmp.cause instanceof PmpUrlSourceError ? pmp.cause.url : undefined;
+    let result: FetchIdlResult = pmp;
+    if (pmp.status !== 'ok') {
+      const anchor = await fetchAnchorIdl(rpc, addr);
+      if (anchor.status === 'ok' || (pmp.status === 'absent' && anchor.status === 'corrupt')) result = anchor;
+    }
 
     if (result.status === 'absent') {
       return NextResponse.json(
@@ -75,6 +85,7 @@ export async function GET(req: NextRequest) {
     const parsed = parseIdl(result.content);
     return NextResponse.json({
       idl: parsed.ok ? parsed.idl : result.content,
+      pmpUrl: result.source === 'anchor' ? pmpUrl : undefined,
       programId: addr,
       reason: parsed.ok ? undefined : parsed.reason,
       type: result.source,

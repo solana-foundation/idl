@@ -180,6 +180,8 @@ if (latest.pmpUrl?.startsWith('https://')) console.log('IDL hosted at', latest.p
 
 `pmpUrl` is owner-chosen text: check its scheme before rendering it as a link.
 
+With `followUrlSources: false`, `fetchIdl` / `fetchIdlWrapped` fall back to Anchor when the PMP IDL is URL-hosted and an Anchor IDL exists, and the result says nothing about the URL. To keep preferring the PMP IDL (say, to load it client-side), call `fetchPmpIdl` first and check for a `PmpUrlSourceError`, as `GET /api/idl` does.
+
 ### Exports
 
 | Export                                            | Purpose                                                                                                                                                                                                                          |
@@ -330,7 +332,7 @@ All routes accept a **`cluster`** parameter (`mainnet-beta` (default) or `devnet
 }
 ```
 
-`type` is `"pmp"` or `"anchor"`. `idl` is JSON-parsed when possible, otherwise returned as a string. Returns `400` for a missing or invalid `programId` / `cluster`, `404` when neither source has an IDL, `422` when an IDL account is present but its bytes can't be decoded (`{ error, source, reason }`) or the PMP IDL is hosted at a URL (`{ error, source, reason, url }`), `500` when the cluster's RPC env var is unset.
+`type` is `"pmp"` or `"anchor"`. `idl` is JSON-parsed when possible, otherwise returned as a string. An Anchor result carries `pmpUrl` when the program's preferred PMP IDL is hosted at a URL, which the server does not fetch. Returns `400` for a missing or invalid `programId` / `cluster`, `404` when neither source has an IDL, `422` when an IDL account is present but its bytes can't be decoded (`{ error, source, reason }`) or the PMP IDL is hosted at a URL and there is no Anchor IDL (`{ error, source, reason, url }`), `500` when the cluster's RPC env var is unset.
 
 **`GET /api/latest?programId=<address>&cluster=<cluster>`** — Returns **both** current sources side by side (when present): derived `pmpAddress`, `anchorAddress`, and two arrays `pmp` and `anchor`, each with at most one entry including decoded version metadata and the full `content` string for the live IDL. When the PMP IDL is hosted at a URL, `pmp` is empty and `pmpUrl` holds the URL.
 

@@ -187,7 +187,9 @@ export default function DocsPage() {
             </h3>
             <p className="text-zinc-400 text-sm leading-relaxed">
               Current IDL for a program, resolved PMP-first with fndn fallback then Anchor.
-              Returns <Inline>404</Inline> if no IDL exists.
+              Returns <Inline>404</Inline> if no IDL exists. The server does not fetch a PMP IDL
+              hosted at a URL: an Anchor result then carries it as <Inline>pmpUrl</Inline>, and
+              with no Anchor IDL the response is a <Inline>422</Inline> with <Inline>url</Inline>.
             </p>
             <Code>{`curl "${BASE}/api/idl?programId=${PROGRAM}"`}</Code>
             <Code>{`{

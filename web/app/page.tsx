@@ -84,6 +84,13 @@ type CurrentIdlResponse = {
   reason?: 'json' | 'shape';
   /** Set when the IDL is hosted at this URL and was loaded by the browser, not the server. */
   hostedFrom?: string;
+  /**
+   * Set (by /api/idl) on an Anchor result when the program's preferred PMP IDL
+   * is hosted at this URL, which the server does not fetch: the browser tries it first.
+   */
+  pmpUrl?: string;
+  /** Client-side only: why the browser could not load `pmpUrl`, so the Anchor IDL is shown instead. */
+  pmpUrlError?: string;
 };
 
 type LatestSnapshot = {
@@ -109,10 +116,42 @@ type LatestResponse = {
   pmpUrlError?: string;
 };
 
-// Mirrors of `@solana/idl`'s `URL_FETCH_TIMEOUT_MS`, `MAX_DECOMPRESSED_BYTES`
-// and `parseIdl`. Importing them would pull pako into this client bundle.
+// Local copies of `@solana/idl`'s `URL_FETCH_TIMEOUT_MS`, `MAX_DECOMPRESSED_BYTES`,
+// `readCapped` and `parseIdl`. The package ships as one bundle that imports
+// pako at the top, so importing anything from it here would add pako (~45 kB)
+// to this client page.
 const HOSTED_IDL_TIMEOUT_MS = 10_000;
 const HOSTED_IDL_MAX_BYTES = 32 * 1024 * 1024;
+
+class HostedIdlTooLargeError extends Error {
+  constructor() {
+    super(`the IDL is larger than ${HOSTED_IDL_MAX_BYTES / (1024 * 1024)} MiB`);
+  }
+}
+
+/** Read `stream` to the end, cancelling it and throwing as soon as it passes `maxBytes`. */
+async function readCapped(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new HostedIdlTooLargeError();
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
 
 function parseIdl(content: string): { ok: true; idl: unknown } | { ok: false; reason: 'json' | 'shape' } {
   let parsed: unknown;
@@ -129,9 +168,11 @@ function parseIdl(content: string): { ok: true; idl: unknown } | { ok: false; re
  * Load a URL-hosted PMP IDL in the visitor's browser. The server never fetches
  * these (the URL is chosen by the program's owner, so fetching it server-side
  * would make the deployment an open proxy), but the browser can, with the same
- * limits the library applies: `https:` only, a timeout, and a size cap. No
- * cookies or referrer are sent. Hosts without CORS headers fail here, and the
- * UI falls back to a link.
+ * limits the library applies: `https:` only, a timeout, and a size cap. The
+ * body is read in chunks and cancelled as soon as it passes the cap, so a huge
+ * response (with or without a Content-Length) can't exhaust the tab's memory.
+ * No cookies or referrer are sent. Hosts without CORS headers fail here, and
+ * the UI falls back to a link.
  */
 async function fetchHostedIdl(url: string): Promise<string> {
   if (!isHttpsUrl(url)) throw new Error('only https URLs are loaded');
@@ -140,13 +181,32 @@ async function fetchHostedIdl(url: string): Promise<string> {
     referrerPolicy: 'no-referrer',
     signal: AbortSignal.timeout(HOSTED_IDL_TIMEOUT_MS),
   });
-  if (!isHttpsUrl(res.url || url)) throw new Error('redirected to a non-https URL');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  if (Number(res.headers.get('content-length')) > HOSTED_IDL_MAX_BYTES) throw new Error('the IDL is too large');
-  const text = await res.text();
-  if (text.length > HOSTED_IDL_MAX_BYTES) throw new Error('the IDL is too large');
-  if (!text) throw new Error('the response is empty');
-  return text;
+  try {
+    if (!isHttpsUrl(res.url || url)) throw new Error('redirected to a non-https URL');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (Number(res.headers.get('content-length')) > HOSTED_IDL_MAX_BYTES) throw new HostedIdlTooLargeError();
+    const body = res.body ? await readCapped(res.body, HOSTED_IDL_MAX_BYTES) : new Uint8Array(0);
+    if (body.byteLength === 0) throw new Error('the response is empty');
+    return new TextDecoder().decode(body);
+  } catch (err) {
+    // Stop a rejected download now; a no-op once readCapped has cancelled or finished it.
+    await res.body?.cancel().catch(() => {});
+    throw err;
+  }
+}
+
+/** Load a URL-hosted PMP IDL in the browser, as a Current-tab result. Throws when it can't be loaded. */
+async function loadHostedCurrentIdl(url: string, programId: string): Promise<CurrentIdlResponse> {
+  const content = await fetchHostedIdl(url);
+  const parsed = parseIdl(content);
+  return {
+    hostedFrom: url,
+    idl: parsed.ok ? parsed.idl : content,
+    programId,
+    reason: parsed.ok ? undefined : parsed.reason,
+    type: 'pmp',
+    valid: parsed.ok,
+  };
 }
 
 function isHttpsUrl(url: string): boolean {
@@ -444,6 +504,24 @@ function CurrentIdlPanel({ data }: { data: CurrentIdlResponse }) {
         <code className="text-zinc-400">idl</code>), then Anchor.
       </p>
       {data.hostedFrom && <HostedFromNote url={data.hostedFrom} />}
+      {data.pmpUrl && data.pmpUrlError && (
+        <p className="text-[11px] text-amber-300/90 break-all">
+          ⚠ Showing the Anchor IDL. The program&apos;s preferred PMP IDL is hosted off-chain at{' '}
+          {isHttpsUrl(data.pmpUrl) ? (
+            <a
+              href={data.pmpUrl}
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+              className="font-mono text-violet-300 underline underline-offset-2"
+            >
+              {data.pmpUrl}
+            </a>
+          ) : (
+            <span className="font-mono">{data.pmpUrl}</span>
+          )}
+          , and your browser could not load it: {data.pmpUrlError}.
+        </p>
+      )}
       {invalid && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-800/50 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
           <span aria-hidden className="mt-px">
@@ -812,23 +890,24 @@ export default function Home() {
           );
           const json = (await res.json()) as CurrentIdlResponse & { error?: string; url?: string };
           if (res.status === 422 && json.url) {
-            // The PMP IDL is hosted at a URL the server does not fetch: try it from the browser.
+            // The PMP IDL is hosted at a URL the server does not fetch, and there
+            // is no Anchor IDL to fall back to: try the URL from the browser.
             try {
-              const content = await fetchHostedIdl(json.url);
-              const parsed = parseIdl(content);
-              setCurrentData({
-                hostedFrom: json.url,
-                idl: parsed.ok ? parsed.idl : content,
-                programId: id,
-                reason: parsed.ok ? undefined : parsed.reason,
-                type: 'pmp',
-                valid: parsed.ok,
-              });
+              setCurrentData(await loadHostedCurrentIdl(json.url, id));
             } catch (err) {
               setError(`The PMP IDL is hosted at ${json.url}, and your browser could not load it: ${hostedFetchError(err)}`);
             }
           } else if (!res.ok) {
             setError(json.error ?? `HTTP ${res.status}`);
+          } else if (json.pmpUrl) {
+            // An Anchor IDL came back, but the preferred PMP IDL is hosted at a
+            // URL: try it from the browser first, and keep Anchor if it fails.
+            const anchor = json as CurrentIdlResponse;
+            try {
+              setCurrentData(await loadHostedCurrentIdl(json.pmpUrl, id));
+            } catch (err) {
+              setCurrentData({ ...anchor, pmpUrlError: hostedFetchError(err) });
+            }
           } else {
             setCurrentData(json as CurrentIdlResponse);
           }
