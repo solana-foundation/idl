@@ -187,7 +187,10 @@ export default function DocsPage() {
             </h3>
             <p className="text-zinc-400 text-sm leading-relaxed">
               Current IDL for a program, resolved PMP-first with fndn fallback then Anchor.
-              Returns <Inline>404</Inline> if no IDL exists.
+              Returns <Inline>404</Inline> if no IDL exists. The server does not fetch a PMP IDL
+              hosted at a URL: an Anchor result then carries it as <Inline>pmpUrl</Inline>, and
+              with no Anchor IDL the response is a <Inline>422</Inline> with{' '}
+              <Inline>reason: &quot;url&quot;</Inline> and <Inline>url</Inline>.
             </p>
             <Code>{`curl "${BASE}/api/idl?programId=${PROGRAM}"`}</Code>
             <Code>{`{
@@ -206,7 +209,10 @@ export default function DocsPage() {
             <p className="text-zinc-400 text-sm leading-relaxed">
               PMP and Anchor side-by-side with version, slot, and timestamp. Each source returns at
               most one entry (the live revision). Either array can be empty if that source has no
-              IDL.
+              IDL. When the PMP IDL is hosted at a URL, <Inline>pmp</Inline> is empty and{' '}
+              <Inline>pmpUrl</Inline> holds the URL, with the reason in{' '}
+              <Inline>pmpUrlError</Inline>: this server does not fetch off-chain IDLs
+              (the web UI loads them in your browser instead, where the host allows it).
             </p>
             <Code>{`curl "${BASE}/api/latest?programId=${PROGRAM}&cluster=mainnet-beta"`}</Code>
           </article>
@@ -309,7 +315,8 @@ curl -X POST "${BASE}/api/history" \\
               </li>
               <li>
                 <Inline>422</Inline> — (<Inline>/api/idl</Inline> only) an IDL account is present
-                but its bytes can&apos;t be decoded
+                but its bytes can&apos;t be decoded, or the PMP IDL is hosted at a URL (given as{' '}
+                <Inline>url</Inline>), which this server does not fetch
               </li>
               <li>
                 <Inline>500</Inline> — server-side RPC failure or missing{' '}

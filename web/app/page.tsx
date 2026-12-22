@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { isAddress } from '@solana/kit';
 import Link from 'next/link';
 
@@ -82,6 +82,15 @@ type CurrentIdlResponse = {
   /** false when the on-chain content isn't a usable IDL (then `idl` is the raw string). */
   valid?: boolean;
   reason?: 'json' | 'shape';
+  /** Set when the IDL is hosted at this URL and was loaded by the browser, not the server. */
+  hostedFrom?: string;
+  /**
+   * Set (by /api/idl) on an Anchor result when the program's preferred PMP IDL
+   * is hosted at this URL, which the server does not fetch: the browser tries it first.
+   */
+  pmpUrl?: string;
+  /** Client-side only: why the browser could not load `pmpUrl`, so the Anchor IDL is shown instead. */
+  pmpUrlLoadError?: string;
 };
 
 type LatestSnapshot = {
@@ -91,6 +100,8 @@ type LatestSnapshot = {
   /** false when `content` isn't usable JSON (annotated by /api/latest via parseIdl). */
   valid?: boolean;
   reason?: 'json' | 'shape';
+  /** Set when the IDL is hosted at this URL and was loaded by the browser, not the server. */
+  hostedFrom?: string;
 };
 
 type LatestResponse = {
@@ -99,7 +110,256 @@ type LatestResponse = {
   anchorAddress: string;
   pmp: LatestSnapshot[];
   anchor: LatestSnapshot[];
+  /** Set when the PMP IDL is hosted at a URL, which the server does not fetch. Owner-chosen: check the scheme before linking. */
+  pmpUrl?: string;
+  /** Client-side only: why the browser could not load `pmpUrl` either. */
+  pmpUrlLoadError?: string;
 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isOptional<T>(value: unknown, guard: (v: unknown) => v is T): value is T | undefined {
+  return value === undefined || guard(value);
+}
+
+const isString = (v: unknown): v is string => typeof v === 'string';
+const isBoolean = (v: unknown): v is boolean => typeof v === 'boolean';
+const isSource = (v: unknown): v is 'pmp' | 'anchor' => v === 'pmp' || v === 'anchor';
+const isValidationReason = (v: unknown): v is 'json' | 'shape' => v === 'json' || v === 'shape';
+
+/** An API error body's `error`, or the status when the body has none. */
+function apiErrorMessage(status: number, body: unknown): string {
+  return isRecord(body) && isString(body.error) ? body.error : `HTTP ${status}`;
+}
+
+/** Outcome of `GET /api/idl`: an IDL, a PMP IDL hosted at `url` for the browser to load, or a failure. */
+type CurrentIdlApiResult =
+  | { kind: 'idl'; data: CurrentIdlResponse }
+  | { kind: 'hosted'; url: string }
+  | { kind: 'error'; message: string };
+
+function parseCurrentIdlApiResponse(status: number, ok: boolean, body: unknown): CurrentIdlApiResult {
+  if (status === 422 && isRecord(body) && body.reason === 'url' && isString(body.url)) {
+    return { kind: 'hosted', url: body.url };
+  }
+  if (!ok) return { kind: 'error', message: apiErrorMessage(status, body) };
+  if (
+    !isRecord(body) ||
+    !isString(body.programId) ||
+    !isSource(body.type) ||
+    !('idl' in body) ||
+    !isOptional(body.valid, isBoolean) ||
+    !isOptional(body.reason, isValidationReason) ||
+    !isOptional(body.pmpUrl, isString)
+  ) {
+    return { kind: 'error', message: 'Unexpected response from /api/idl' };
+  }
+  return {
+    data: {
+      idl: body.idl,
+      pmpUrl: body.pmpUrl,
+      programId: body.programId,
+      reason: body.reason,
+      type: body.type,
+      valid: body.valid,
+    },
+    kind: 'idl',
+  };
+}
+
+function parseLatestSnapshot(value: unknown): LatestSnapshot | undefined {
+  if (
+    !isRecord(value) ||
+    !isSource(value.type) ||
+    !(value.version === null || isString(value.version)) ||
+    !isString(value.content) ||
+    !isOptional(value.valid, isBoolean) ||
+    !isOptional(value.reason, isValidationReason)
+  ) {
+    return undefined;
+  }
+  return { content: value.content, reason: value.reason, type: value.type, valid: value.valid, version: value.version };
+}
+
+function parseLatestSnapshots(value: unknown): LatestSnapshot[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const snapshots = value.map(parseLatestSnapshot);
+  return snapshots.every((s): s is LatestSnapshot => s !== undefined) ? snapshots : undefined;
+}
+
+/** Outcome of `GET /api/latest`: the side-by-side payload, or a failure. */
+type LatestApiResult = { kind: 'latest'; data: LatestResponse } | { kind: 'error'; message: string };
+
+function parseLatestApiResponse(status: number, ok: boolean, body: unknown): LatestApiResult {
+  if (!ok) return { kind: 'error', message: apiErrorMessage(status, body) };
+  const pmp = isRecord(body) ? parseLatestSnapshots(body.pmp) : undefined;
+  const anchor = isRecord(body) ? parseLatestSnapshots(body.anchor) : undefined;
+  if (
+    !isRecord(body) ||
+    !pmp ||
+    !anchor ||
+    !isString(body.programId) ||
+    !isString(body.pmpAddress) ||
+    !isString(body.anchorAddress) ||
+    !isOptional(body.pmpUrl, isString)
+  ) {
+    return { kind: 'error', message: 'Unexpected response from /api/latest' };
+  }
+  return {
+    data: {
+      anchor,
+      anchorAddress: body.anchorAddress,
+      pmp,
+      pmpAddress: body.pmpAddress,
+      pmpUrl: body.pmpUrl,
+      programId: body.programId,
+    },
+    kind: 'latest',
+  };
+}
+
+// Local copies of `@solana/idl`'s `URL_FETCH_TIMEOUT_MS`, `MAX_DECOMPRESSED_BYTES`,
+// `readCapped` and `parseIdl`. The package ships as one bundle that imports
+// pako at the top, so importing anything from it here would add pako (~45 kB)
+// to this client page.
+const HOSTED_IDL_TIMEOUT_MS = 10_000;
+const HOSTED_IDL_MAX_BYTES = 32 * 1024 * 1024;
+
+class HostedIdlTooLargeError extends Error {
+  constructor() {
+    super(`the IDL is larger than ${HOSTED_IDL_MAX_BYTES / (1024 * 1024)} MiB`);
+  }
+}
+
+/** Read `stream` to the end, cancelling it and throwing as soon as it passes `maxBytes`. */
+async function readCapped(stream: ReadableStream<Uint8Array>, maxBytes: number): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new HostedIdlTooLargeError();
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function parseIdl(content: string): { ok: true; idl: unknown } | { ok: false; reason: 'json' | 'shape' } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return { ok: false, reason: 'json' };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { ok: false, reason: 'shape' };
+  return { idl: parsed, ok: true };
+}
+
+/**
+ * Load a URL-hosted PMP IDL in the visitor's browser. The server never fetches
+ * these (the URL is chosen by the program's owner, so fetching it server-side
+ * would make the deployment an open proxy), but the browser can, with the same
+ * limits the library applies: `https:` only, a timeout, and a size cap. The
+ * body is read in chunks and cancelled as soon as it passes the cap, so a huge
+ * response (with or without a Content-Length) can't exhaust the tab's memory.
+ * No cookies or referrer are sent. Hosts without CORS headers fail here, and
+ * the UI falls back to a link.
+ */
+async function fetchHostedIdl(url: string): Promise<string> {
+  if (!isHttpsUrl(url)) throw new Error('only https URLs are loaded');
+  const res = await fetch(url, {
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+    signal: AbortSignal.timeout(HOSTED_IDL_TIMEOUT_MS),
+  });
+  try {
+    if (!isHttpsUrl(res.url || url)) throw new Error('redirected to a non-https URL');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (Number(res.headers.get('content-length')) > HOSTED_IDL_MAX_BYTES) throw new HostedIdlTooLargeError();
+    const body = res.body ? await readCapped(res.body, HOSTED_IDL_MAX_BYTES) : new Uint8Array(0);
+    if (body.byteLength === 0) throw new Error('the response is empty');
+    return new TextDecoder().decode(body);
+  } catch (err) {
+    // Stop a rejected download now; a no-op once readCapped has cancelled or finished it.
+    await res.body?.cancel().catch(() => {});
+    throw err;
+  }
+}
+
+/** Load a URL-hosted PMP IDL in the browser, as a Current-tab result. Throws when it can't be loaded. */
+async function loadHostedCurrentIdl(url: string, programId: string): Promise<CurrentIdlResponse> {
+  const content = await fetchHostedIdl(url);
+  const parsed = parseIdl(content);
+  return {
+    hostedFrom: url,
+    idl: parsed.ok ? parsed.idl : content,
+    programId,
+    reason: parsed.ok ? undefined : parsed.reason,
+    type: 'pmp',
+    valid: parsed.ok,
+  };
+}
+
+function isHttpsUrl(url: string): boolean {
+  return /^https:\/\//i.test(url);
+}
+
+/** Why a browser fetch failed, in words; a CORS block surfaces as a bare TypeError. */
+function hostedFetchError(err: unknown): string {
+  if (err instanceof DOMException && err.name === 'TimeoutError') return 'the request timed out';
+  if (err instanceof TypeError) return 'the host does not allow loading it from this page (CORS) or is unreachable';
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Same `version` / `metadata.version` lookup the library's `fetchLatestIdls` does. */
+function idlVersion(idl: unknown): string | null {
+  if (!idl || typeof idl !== 'object') return null;
+  const o = idl as { version?: unknown; metadata?: { version?: unknown } };
+  const v = o.version ?? o.metadata?.version;
+  return typeof v === 'string' ? v : null;
+}
+
+/** An owner-chosen URL: a link only when it is `https:`, plain text otherwise. */
+function OffChainUrl({ url }: { url: string }) {
+  return isHttpsUrl(url) ? (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer nofollow"
+      className="font-mono text-violet-300 underline underline-offset-2"
+    >
+      {url}
+    </a>
+  ) : (
+    <span className="font-mono">{url}</span>
+  );
+}
+
+/** Shown under a browser-loaded IDL: where it came from, and that the server did not fetch it. */
+function HostedFromNote({ url }: { url: string }) {
+  return (
+    <p className="text-[11px] text-zinc-500 break-all">
+      Hosted off-chain: loaded by your browser from{' '}
+      <a href={url} target="_blank" rel="noopener noreferrer nofollow" className="font-mono text-violet-300 underline underline-offset-2">
+        {url}
+      </a>
+      .
+    </p>
+  );
+}
 
 type SecurityTxtFields = {
   // Neodyme `.security.txt` keys
@@ -363,6 +623,13 @@ function CurrentIdlPanel({ data }: { data: CurrentIdlResponse }) {
         Same resolution as the CLI <code className="text-zinc-400">--current</code>: Program Metadata first (seed{' '}
         <code className="text-zinc-400">idl</code>), then Anchor.
       </p>
+      {data.hostedFrom && <HostedFromNote url={data.hostedFrom} />}
+      {data.pmpUrl && data.pmpUrlLoadError && (
+        <p className="text-[11px] text-amber-300/90 break-all">
+          ⚠ Showing the Anchor IDL. The program&apos;s preferred PMP IDL is hosted off-chain at{' '}
+          <OffChainUrl url={data.pmpUrl} />, and your browser could not load it: {data.pmpUrlLoadError}.
+        </p>
+      )}
       {invalid && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-800/50 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
           <span aria-hidden className="mt-px">
@@ -407,12 +674,18 @@ function LatestTrackCard({
   rows,
   accent,
   fileSlug,
+  hostedUrl,
+  hostedError,
 }: {
   title: string;
   address: string;
   rows: LatestSnapshot[];
   accent: 'violet' | 'sky';
   fileSlug: string;
+  /** The URL the IDL is hosted at, when it was not loaded. */
+  hostedUrl?: string;
+  /** Why the browser could not load `hostedUrl`. */
+  hostedError?: string;
 }) {
   const ring = accent === 'violet' ? 'border-violet-900/40' : 'border-sky-900/40';
   const v = rows[0];
@@ -436,7 +709,13 @@ function LatestTrackCard({
         )}
       </div>
       <p className="text-[11px] font-mono text-zinc-500 break-all">{address}</p>
-      {!v ? (
+      {v?.hostedFrom && <HostedFromNote url={v.hostedFrom} />}
+      {!v && hostedUrl ? (
+        <p className="text-zinc-400 text-sm break-all">
+          This IDL is hosted off-chain at <OffChainUrl url={hostedUrl} />
+          {hostedError ? `, which your browser could not load: ${hostedError}.` : ', which this site does not load.'}
+        </p>
+      ) : !v ? (
         <p className="text-zinc-500 text-sm italic">No on-chain IDL for this track.</p>
       ) : (
         <div className="space-y-2">
@@ -636,7 +915,15 @@ function LatestPanel({ data }: { data: LatestResponse }) {
         Fetches both PMP and Anchor IDL payloads in parallel (when present), with metadata account addresses.
       </p>
       <div className="grid gap-4 sm:grid-cols-2">
-        <LatestTrackCard title="Program Metadata (PMP)" address={data.pmpAddress} rows={data.pmp} accent="violet" fileSlug="pmp" />
+        <LatestTrackCard
+          title="Program Metadata (PMP)"
+          address={data.pmpAddress}
+          rows={data.pmp}
+          accent="violet"
+          fileSlug="pmp"
+          hostedUrl={data.pmpUrl}
+          hostedError={data.pmpUrlLoadError}
+        />
         <LatestTrackCard title="Anchor IDL" address={data.anchorAddress} rows={data.anchor} accent="sky" fileSlug="anchor" />
       </div>
     </div>
@@ -652,7 +939,7 @@ export default function Home() {
   const [latestData, setLatestData] = useState<LatestResponse | null>(null);
   const [historyData, setHistoryData] = useState<HistoryResponse | null>(null);
   const [securityData, setSecurityData] = useState<SecurityTxtResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ReactNode>(null);
 
   // Latest committed query inputs, mirrored into refs so `search` can read the
   // current values without closing over them — that keeps `search` a *stable*
@@ -697,21 +984,63 @@ export default function Home() {
           const res = await fetch(
             `/api/idl?programId=${encodeURIComponent(id)}&cluster=${c}`,
           );
-          const json = (await res.json()) as CurrentIdlResponse & { error?: string };
-          if (!res.ok) {
-            setError(json.error ?? `HTTP ${res.status}`);
+          const result = parseCurrentIdlApiResponse(res.status, res.ok, await res.json());
+          if (result.kind === 'hosted') {
+            // The PMP IDL is hosted at a URL the server does not fetch, and there
+            // is no Anchor IDL to fall back to: try the URL from the browser.
+            const hostedUrl = result.url;
+            try {
+              setCurrentData(await loadHostedCurrentIdl(hostedUrl, id));
+            } catch (err) {
+              setError(
+                <span className="break-all">
+                  The PMP IDL is hosted at <OffChainUrl url={hostedUrl} />, and your browser could not load it:{' '}
+                  {hostedFetchError(err)}
+                </span>,
+              );
+            }
+          } else if (result.kind === 'error') {
+            setError(result.message);
+          } else if (result.data.pmpUrl) {
+            // An Anchor IDL came back, but the preferred PMP IDL is hosted at a
+            // URL: try it from the browser first, and keep Anchor if it fails.
+            const anchor = result.data;
+            try {
+              setCurrentData(await loadHostedCurrentIdl(result.data.pmpUrl, id));
+            } catch (err) {
+              setCurrentData({ ...anchor, pmpUrlLoadError: hostedFetchError(err) });
+            }
           } else {
-            setCurrentData(json as CurrentIdlResponse);
+            setCurrentData(result.data);
           }
         } else if (m === 'latest') {
           const res = await fetch(
             `/api/latest?programId=${encodeURIComponent(id)}&cluster=${c}`,
           );
-          const json = (await res.json()) as LatestResponse & { error?: string };
-          if (!res.ok) {
-            setError(json.error ?? `HTTP ${res.status}`);
+          const result = parseLatestApiResponse(res.status, res.ok, await res.json());
+          if (result.kind === 'error') {
+            setError(result.message);
+          } else if (result.data.pmp.length === 0 && result.data.pmpUrl) {
+            // The PMP IDL is hosted at a URL the server does not fetch: try it from the browser.
+            const json = result.data;
+            const hostedUrl = result.data.pmpUrl;
+            try {
+              const content = await fetchHostedIdl(hostedUrl);
+              const parsed = parseIdl(content);
+              const snapshot: LatestSnapshot = {
+                content,
+                hostedFrom: hostedUrl,
+                reason: parsed.ok ? undefined : parsed.reason,
+                type: 'pmp',
+                valid: parsed.ok,
+                version: parsed.ok ? idlVersion(parsed.idl) : null,
+              };
+              setLatestData({ ...json, pmp: [snapshot] });
+            } catch (err) {
+              setLatestData({ ...json, pmpUrlLoadError: hostedFetchError(err) });
+            }
           } else {
-            setLatestData(json as LatestResponse);
+            setLatestData(result.data);
           }
         } else if (m === 'security') {
           const res = await fetch(

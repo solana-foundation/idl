@@ -31,7 +31,8 @@ export type Idl<T = unknown> = {
  *    the parsed form lives only on {@link Idl}, never duplicated alongside
  *    `content`.
  *  - `corrupt` is **about bytes**: the account exists but its bytes fail to
- *    decode structurally — `'framing'` or `'payload'`. Decoded content that
+ *    decode structurally — `'framing'` or `'payload'` — or, for PMP, its
+ *    content is hosted at a URL that was not retrieved (`'url'`). Decoded content that
  *    isn't valid JSON is *not* corrupt (it's `ok`, raw bytes preserved); that's
  *    a validation failure surfaced at unwrap time.
  *  - `absent` — no account published. Carries the `address` that was queried
@@ -135,7 +136,9 @@ export function unwrapIdlOrThrow<T = unknown>(result: AnyIdlResult): Idl<T> | nu
             return null;
         case 'corrupt':
             throw new IdlDecodeError(
-                `IDL account at ${result.address} is present but its bytes failed to decode (${result.reason})`,
+                result.reason === 'url'
+                    ? `IDL account at ${result.address} points to content hosted at a URL that was not retrieved (url)`
+                    : `IDL account at ${result.address} is present but its bytes failed to decode (${result.reason})`,
                 { address: result.address, cause: result.cause, reason: result.reason },
             );
         case 'ok': {
