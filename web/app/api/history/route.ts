@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { Address, createSolanaRpc } from '@solana/kit';
-import { fetchAllHistories, type Snapshot } from '@solana/idl';
+import { extractIdlVersions, fetchAllHistories, type Snapshot } from '@solana/idl';
 import {
   envVarForCluster,
   parseCluster,
@@ -35,56 +35,15 @@ function fmtTime(blockTime: bigint | null): string | null {
 }
 
 function extractVersions(snapshots: Snapshot[], type: 'pmp' | 'anchor'): IdlVersion[] {
-  const versions: {
-    content: string;
-    version: string | null;
-    fromSlot: bigint;
-    fromTime: bigint | null;
-  }[] = [];
-
-  let prevContent: string | null = null;
-  for (const snap of snapshots) {
-    if (snap.decodedContent === null) continue;
-    if (snap.decodedContent === prevContent) continue;
-    prevContent = snap.decodedContent;
-
-    let version: string | null = null;
-    try {
-      const parsed = JSON.parse(snap.decodedContent) as Record<string, unknown>;
-      const v =
-        parsed['version'] ??
-        (parsed['metadata'] as Record<string, unknown> | undefined)?.['version'];
-      if (typeof v === 'string') version = v;
-    } catch {
-      /* not JSON */
-    }
-
-    versions.push({
-      content: snap.decodedContent,
-      version,
-      fromSlot: snap.slot,
-      fromTime: snap.blockTime,
-    });
-  }
-
-  const lastSnap = snapshots[snapshots.length - 1];
-  const isClosed = lastSnap && !lastSnap.state;
-
-  return versions.map((v, i) => {
-    const next = versions[i + 1];
-    const activeTo: IdlVersion['activeTo'] = next
-      ? { slot: next.fromSlot.toString(), time: fmtTime(next.fromTime) }
-      : isClosed
-        ? { slot: lastSnap.slot.toString(), time: fmtTime(lastSnap.blockTime) }
-        : 'current';
-
+  return extractIdlVersions(snapshots).map((v) => {
+    const activeFrom = { slot: v.from.slot.toString(), time: fmtTime(v.from.blockTime) };
     return {
       type,
       version: v.version,
-      slot: v.fromSlot.toString(),
-      time: fmtTime(v.fromTime),
-      activeFrom: { slot: v.fromSlot.toString(), time: fmtTime(v.fromTime) },
-      activeTo,
+      slot: activeFrom.slot,
+      time: activeFrom.time,
+      activeFrom,
+      activeTo: v.to ? { slot: v.to.slot.toString(), time: fmtTime(v.to.blockTime) } : 'current',
       content: v.content,
     };
   });
