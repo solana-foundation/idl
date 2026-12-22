@@ -64,7 +64,8 @@ export type LatestIdls = {
     pmpUrlError?: { kind: PmpUrlSourceErrorKind; status?: number; message: string };
 };
 
-function extractVersion(content: string): string | null {
+/** @internal The `version` (or `metadata.version`) string of an IDL's JSON, or `null`. */
+export function extractVersion(content: string): string | null {
     try {
         const parsed = JSON.parse(content) as Record<string, unknown>;
         const v = parsed['version'] ?? (parsed['metadata'] as Record<string, unknown> | undefined)?.['version'];

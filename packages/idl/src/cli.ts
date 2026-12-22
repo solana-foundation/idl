@@ -21,6 +21,7 @@ const PKG_VERSION: string = (() => {
 
 import { findAnchorIdlAddress, reconstructAnchorHistory } from './anchor.js';
 import { fetchIdlFromBuffer, fetchIdlWrapped } from './current-idl.js';
+import { extractIdlVersions } from './history.js';
 import { parseIdl } from './idl-result.js';
 import { fetchLatestIdls } from './latest-idl.js';
 import { buildPmpIdlLookups } from './pmp-idl.js';
@@ -155,56 +156,17 @@ type IdlVersion = {
 function dumpDistinctIdls(snapshots: Snapshot[], outDir: string): number {
     fs.mkdirSync(outDir, { recursive: true });
 
-    const versions: {
-        content: string;
-        version: string | null;
-        fromSlot: bigint;
-        fromTime: bigint | null;
-    }[] = [];
-
-    let prevContent: string | null = null;
-    for (const snap of snapshots) {
-        if (snap.decodedContent === null) continue;
-        if (snap.decodedContent === prevContent) continue;
-        prevContent = snap.decodedContent;
-
-        let version: string | null = null;
-        try {
-            const parsed = JSON.parse(snap.decodedContent) as Record<string, unknown>;
-            const v = parsed['version'] ?? (parsed['metadata'] as Record<string, unknown> | undefined)?.['version'];
-            if (typeof v === 'string') version = v;
-        } catch {
-            /* not JSON */
-        }
-
-        versions.push({
-            content: snap.decodedContent,
-            fromSlot: snap.slot,
-            fromTime: snap.blockTime,
-            version,
-        });
-    }
-
-    const lastSnap = snapshots[snapshots.length - 1];
-    const isClosed = lastSnap && !lastSnap.state;
+    const versions = extractIdlVersions(snapshots);
 
     const index: IdlVersion[] = [];
-    for (let i = 0; i < versions.length; i++) {
-        const v = versions[i];
+    for (const v of versions) {
         const suffix = v.version ? `_v${v.version}` : '';
-        const filename = `${v.fromSlot}${suffix}.json`;
+        const filename = `${v.from.slot}${suffix}.json`;
         fs.writeFileSync(path.join(outDir, filename), v.content);
 
-        const next = versions[i + 1];
-        const activeTo: IdlVersion['activeTo'] = next
-            ? { slot: next.fromSlot.toString(), time: fmtTimeIso(next.fromTime) }
-            : isClosed
-              ? { slot: lastSnap.slot.toString(), time: fmtTimeIso(lastSnap.blockTime) }
-              : 'current';
-
         index.push({
-            activeFrom: { slot: v.fromSlot.toString(), time: fmtTimeIso(v.fromTime) },
-            activeTo,
+            activeFrom: { slot: v.from.slot.toString(), time: fmtTimeIso(v.from.blockTime) },
+            activeTo: v.to ? { slot: v.to.slot.toString(), time: fmtTimeIso(v.to.blockTime) } : 'current',
             filename,
             version: v.version,
         });

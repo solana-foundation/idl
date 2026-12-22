@@ -26,8 +26,8 @@ export { fetchLatestIdls } from './latest-idl.js';
 export type { LatestIdls, LatestIdlVersion } from './latest-idl.js';
 
 // ─── History reconstruction ──────────────────────────────────────────────────
-export { fetchAllHistories } from './history.js';
-export type { AllHistories } from './history.js';
+export { extractIdlVersions, fetchAllHistories } from './history.js';
+export type { AllHistories, IdlHistoryPoint, IdlVersionSpan } from './history.js';
 
 export { findPmpMetadataAddress, reconstructPmpHistory } from './program-metadata.js';
 export type { VirtualState } from './program-metadata.js';

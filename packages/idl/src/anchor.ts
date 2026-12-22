@@ -353,6 +353,9 @@ export async function reconstructAnchorHistory(rpc: SolanaRpcClient, programId: 
         if (relevant.length === 0) continue;
 
         let lastName = 'Unknown';
+        // Whether the account is closed after this transaction. A `Close` does
+        // not end the history: the IDL account can be created again at the
+        // same PDA, so replay carries on from the emptied state.
         let closed = false;
 
         for (const ix of relevant) {
@@ -360,6 +363,7 @@ export async function reconstructAnchorHistory(rpc: SolanaRpcClient, programId: 
             const info = identifyInstruction(bytes, discs);
             if (!info) continue;
             lastName = info.name;
+            closed = false;
 
             const next = cloneAnchorState(state);
 
@@ -411,7 +415,6 @@ export async function reconstructAnchorHistory(rpc: SolanaRpcClient, programId: 
             }
 
             state = next;
-            if (closed) break;
         }
 
         let decodedContent: string | null = null;
@@ -427,8 +430,6 @@ export async function reconstructAnchorHistory(rpc: SolanaRpcClient, programId: 
             slot: sigInfo.slot,
             state: closed ? null : cloneAnchorState(state),
         });
-
-        if (closed) break;
     }
 
     return snapshots;

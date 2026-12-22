@@ -337,16 +337,17 @@ export async function reconstructPmpHistory(
         if (relevant.length === 0) continue;
 
         let lastName = 'Unknown';
+        // Whether the account is closed after this transaction. A `Close` does
+        // not end the history: the same PDA can be allocated and written again
+        // (e.g. a buffer that was closed, then recreated for the real upload),
+        // so replay restarts from an empty account and carries on.
         let closed = false;
 
         for (const ix of relevant) {
             const result = await applyInstruction(state, ix, keys, rpc);
-            state = result.next;
             lastName = result.name;
-            if (result.closed) {
-                closed = true;
-                break;
-            }
+            closed = result.closed;
+            state = closed ? emptyState() : result.next;
         }
 
         snapshots.push({
@@ -357,8 +358,6 @@ export async function reconstructPmpHistory(
             slot: sigInfo.slot,
             state: closed ? null : cloneState(state),
         });
-
-        if (closed) break;
     }
 
     return snapshots;

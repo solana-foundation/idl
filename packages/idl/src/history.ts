@@ -2,6 +2,7 @@ import { type Seed } from '@solana-program/program-metadata';
 import { assertIsAddress, type Address } from '@solana/kit';
 
 import { findAnchorIdlAddress, reconstructAnchorHistory } from './anchor.js';
+import { extractVersion } from './latest-idl.js';
 import { buildPmpIdlLookups } from './pmp-idl.js';
 import { reconstructPmpHistory } from './program-metadata.js';
 import type { Snapshot, SolanaRpcClient } from './rpc.js';
@@ -66,4 +67,53 @@ export async function fetchAllHistories(
         pmpAddress: pmpResult?.address ?? canonicalPmpAddress,
         programId,
     };
+}
+
+/** A slot and its block time, as recorded on a {@link Snapshot}. */
+export type IdlHistoryPoint = { slot: bigint; blockTime: bigint | null };
+
+/** One distinct IDL revision, and when it was live. */
+export type IdlVersionSpan = {
+    /** The decoded IDL, byte-exact. */
+    content: string;
+    /** The IDL's `version` (or `metadata.version`) field, or `null`. */
+    version: string | null;
+    /** The transaction that made this content live. */
+    from: IdlHistoryPoint;
+    /**
+     * The transaction that replaced it (the next revision) or removed it (a
+     * `Close`); `null` while it is still the live IDL.
+     */
+    to: IdlHistoryPoint | null;
+};
+
+/**
+ * Collapse a replayed snapshot history (from {@link reconstructPmpHistory},
+ * {@link reconstructAnchorHistory} or {@link fetchAllHistories}) into its
+ * distinct IDL revisions, oldest first.
+ *
+ * Snapshots whose state doesn't decode (a buffer mid-upload, say) are skipped,
+ * and a run of identical content is one revision. A `Close` ends the live
+ * revision at that slot; content published after the account is recreated is a
+ * new revision, even when it matches what was there before.
+ */
+export function extractIdlVersions(snapshots: readonly Snapshot[]): IdlVersionSpan[] {
+    const versions: IdlVersionSpan[] = [];
+    let live = null as IdlVersionSpan | null;
+
+    for (const snap of snapshots) {
+        const point = { blockTime: snap.blockTime, slot: snap.slot };
+        if (!snap.state) {
+            // Closed: whatever was live is gone from this slot on.
+            if (live) live.to = point;
+            live = null;
+            continue;
+        }
+        if (snap.decodedContent === null || snap.decodedContent === live?.content) continue;
+
+        if (live) live.to = point;
+        live = { content: snap.decodedContent, from: point, to: null, version: extractVersion(snap.decodedContent) };
+        versions.push(live);
+    }
+    return versions;
 }
